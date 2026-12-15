@@ -1,0 +1,16 @@
+{{define "content"}}
+<h1>SSH</h1>
+<div class="bento">
+  <div class="tile hot"><span class="k">Неверный пароль, сутки</span><span class="v">{{num .Fails}}</span><span class="d">с {{num .IPs}} адресов</span></div>
+  <div class="tile wide3"><span class="k">По часам</span>
+    <div class="bars">{{$m := 0}}{{range .Hourly}}{{if gt . $m}}{{$m = .}}{{end}}{{end}}{{range .Hourly}}<i style="--h:{{pct . $m}}%" title="{{.}}"></i>{{end}}</div>
+  </div>
+</div>
+<div class="two">
+  <section><h2>Кто перебирает</h2><div class="card list">{{range .Top}}<a class="li" href="/ip/{{index . 0}}"><span class="ip grow">{{index . 0}}</span><b>{{index . 1}}</b></a>{{else}}<p class="mute">Никто.</p>{{end}}</div></section>
+  <section><h2>Какие имена</h2><div class="card list">{{range .Users}}<div class="li"><span class="grow">{{index . 0}}</span><b>{{index . 1}}</b></div>{{end}}</div></section>
+</div>
+<h2>Входы</h2>
+<div class="card list">{{range .Accepted}}<a class="li" href="/ip/{{.IP}}"><span>{{date .TS}}</span><span class="ip">{{.IP}}</span><span class="grow">{{.User}}</span></a>{{else}}<p class="mute">Входов не записано.</p>{{end}}</div>
+<p class="note">«?» перед именем — такого пользователя на сервере нет.</p>
+{{end}}

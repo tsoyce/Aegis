@@ -1,0 +1,171 @@
+package engine
+
+import (
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tsoyce/aegis/internal/ban"
+	"github.com/tsoyce/aegis/internal/bots"
+	"github.com/tsoyce/aegis/internal/config"
+	"github.com/tsoyce/aegis/internal/event"
+	"github.com/tsoyce/aegis/internal/store"
+)
+
+type fw struct {
+	bans     map[netip.Addr]time.Duration
+	setups   int
+	teardown int
+}
+
+func (f *fw) Setup([]netip.Prefix) error                 { f.setups++; return nil }
+func (f *fw) Ban(ip netip.Addr, ttl time.Duration) error { f.bans[ip] = ttl; return nil }
+func (f *fw) Unban(ip netip.Addr) error                  { delete(f.bans, ip); return nil }
+func (f *fw) Teardown() error                            { f.teardown++; f.bans = map[netip.Addr]time.Duration{}; return nil }
+
+var t0 = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+const owner = "198.51.100.7"
+
+func newEngine(t *testing.T, mode string) (*Engine, *fw, *store.Store) {
+	t.Helper()
+	cfg := config.Default()
+	cfg.Mode = mode
+	cfg.DataDir = t.TempDir()
+	cfg.Allow.CIDRs = []string{owner}
+	st, err := store.Open(cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	f := &fw{bans: map[netip.Addr]time.Duration{}}
+	e, err := New(cfg, st, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := t0
+	e.Now = func() time.Time { return now }
+	if err := e.Setup(); err != nil {
+		t.Fatal(err)
+	}
+	return e, f, st
+}
+
+func brute(e *Engine, ip string, n int, at time.Time) {
+	for i := 0; i < n; i++ {
+		e.Handle(event.Event{Time: at.Add(time.Duration(i) * time.Second), Source: event.SourceSSH, Kind: event.SSHFail,
+			IP: netip.MustParseAddr(ip), User: "root", Method: "password"})
+	}
+	e.flush()
+}
+
+func TestObserveRecordsButNeverBans(t *testing.T) {
+	e, f, st := newEngine(t, "observe")
+	brute(e, "203.0.113.1", 10, t0)
+	if len(f.bans) != 0 || f.setups != 0 {
+		t.Fatalf("режим наблюдения тронул фаервол: %v, setup=%d", f.bans, f.setups)
+	}
+	bs, _ := st.Bans(t0, true, 10)
+	if len(bs) != 1 || bs[0].Applied || !strings.Contains(bs[0].Reason, "root") {
+		t.Fatalf("запись «был бы бан»: %+v", bs)
+	}
+	if n, _ := st.Count("ssh", "ssh_fail", t0.Add(-time.Hour)); n != 10 {
+		t.Fatalf("счётчик ssh_fail %d, ждали 10 (сверка с journald)", n)
+	}
+}
+
+func TestEnforceBansAndEscalates(t *testing.T) {
+	e, f, st := newEngine(t, "enforce")
+	ip := netip.MustParseAddr("203.0.113.2")
+	brute(e, ip.String(), 6, t0)
+	if f.bans[ip] != 10*time.Minute {
+		t.Fatalf("первый бан: %v", f.bans[ip])
+	}
+	// Срок истёк — снова перебор: бан на час.
+	later := t0.Add(20 * time.Minute)
+	e.Now = func() time.Time { return later }
+	brute(e, ip.String(), 6, later)
+	if f.bans[ip] != time.Hour {
+		t.Fatalf("второй бан: %v", f.bans[ip])
+	}
+	if st.BanCount(ip.String(), t0.Add(-time.Hour)) != 2 {
+		t.Fatal("баны не записаны")
+	}
+}
+
+func TestOwnerCannotBeBanned(t *testing.T) {
+	e, f, st := newEngine(t, "enforce")
+	brute(e, owner, 50, t0)
+	for _, p := range []string{"/.env", "/.git/config", "/phpmyadmin/"} {
+		e.Handle(event.Event{Time: t0, Source: event.SourceWeb, Kind: event.WebHit, IP: netip.MustParseAddr(owner), Path: p, Status: 404})
+	}
+	if _, err := e.ManualBan(netip.MustParseAddr(owner), time.Hour, ""); err == nil {
+		t.Fatal("ручной бан владельца прошёл")
+	}
+	if len(f.bans) != 0 {
+		t.Fatalf("владелец забанен: %v", f.bans)
+	}
+	if bs, _ := st.Bans(t0, false, 10); len(bs) != 0 {
+		t.Fatalf("на владельца записан бан: %+v", bs)
+	}
+}
+
+func TestFakeGooglebotBanned(t *testing.T) {
+	e, f, _ := newEngine(t, "enforce")
+	ip := netip.MustParseAddr("203.0.113.3")
+	e.Handle(event.Event{Time: t0, Source: event.SourceWeb, Kind: event.WebHit, IP: ip, Path: "/", Status: 200, UA: "Mozilla/5.0 (compatible; Googlebot/2.1)"})
+	if !e.pending[ip] {
+		t.Fatal("поисковик не отправлен на проверку")
+	}
+	e.applyVerdict(verifyResult{verifyJob{ip, bots.Identify("Googlebot")}, bots.Fake, "evil.example"})
+	if _, ok := f.bans[ip]; !ok {
+		t.Fatal("самозванец не забанен")
+	}
+	real := netip.MustParseAddr("203.0.113.4")
+	e.Handle(event.Event{Time: t0, Source: event.SourceWeb, Kind: event.WebHit, IP: real, Path: "/", Status: 200, UA: "Googlebot/2.1"})
+	e.applyVerdict(verifyResult{verifyJob{real, bots.Identify("Googlebot")}, bots.Genuine, "crawl.googlebot.com"})
+	if _, ok := f.bans[real]; ok {
+		t.Fatal("настоящий Googlebot забанен")
+	}
+}
+
+func TestPanicStopsBans(t *testing.T) {
+	e, f, _ := newEngine(t, "enforce")
+	brute(e, "203.0.113.5", 6, t0)
+	if len(f.bans) != 1 {
+		t.Fatal("нет бана до panic")
+	}
+	if err := Panic(e.Cfg, f); err != nil {
+		t.Fatal(err)
+	}
+	if f.teardown != 1 || len(f.bans) != 0 || !e.Paused() {
+		t.Fatal("panic не снял правила")
+	}
+	brute(e, "203.0.113.6", 10, t0)
+	if len(f.bans) != 0 {
+		t.Fatal("после panic баны ставятся")
+	}
+	if err := e.Resume(); err != nil || e.Paused() {
+		t.Fatal("resume")
+	}
+	if _, ok := f.bans[netip.MustParseAddr("203.0.113.5")]; !ok {
+		t.Fatal("после resume действующий бан не восстановлен")
+	}
+}
+
+func TestBotsNotStoredRaw(t *testing.T) {
+	e, _, st := newEngine(t, "observe")
+	e.Handle(event.Event{Time: t0, Source: event.SourceWeb, Kind: event.WebHit, IP: netip.MustParseAddr("203.0.113.7"), Path: "/", Status: 200, UA: "meta-externalagent/1.1"})
+	e.Handle(event.Event{Time: t0, Source: event.SourceWeb, Kind: event.WebHit, IP: netip.MustParseAddr("203.0.113.8"), Path: "/", Status: 200, UA: "Mozilla/5.0 Safari"})
+	e.flush()
+	rows, _, _ := st.Recent(store.Filter{})
+	if len(rows) != 1 || rows[0].IP != "203.0.113.8" {
+		t.Fatalf("сырьё: %+v", rows)
+	}
+	if h := st.Hourly("web", "web_hit", t0, 1); h[0] != 2 {
+		t.Fatalf("свёртка: %v", h)
+	}
+}
+
+var _ ban.Firewall = (*fw)(nil)

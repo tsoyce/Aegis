@@ -1,0 +1,805 @@
+// Package web — панель (серверный рендер + немного JS, живая лента по SSE)
+// и API: управление для CLI через unix-сокет и API сайтов по токену.
+package web
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"embed"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"io/fs"
+	"net/http"
+	"net/netip"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/tsoyce/aegis/internal/bots"
+	"github.com/tsoyce/aegis/internal/engine"
+	"github.com/tsoyce/aegis/internal/event"
+	"github.com/tsoyce/aegis/internal/score"
+	"github.com/tsoyce/aegis/internal/store"
+)
+
+//go:embed tmpl/*.html
+var tmplFS embed.FS
+
+//go:embed static
+var staticFS embed.FS
+
+var Version = "dev"
+
+type Server struct {
+	E *engine.Engine
+	S *store.Store
+
+	t      map[string]*template.Template
+	secret []byte
+}
+
+func New(e *engine.Engine) (*Server, error) {
+	s := &Server{E: e, S: e.Store, t: map[string]*template.Template{}}
+	h := sha256.Sum256([]byte("aegis-panel|" + e.Cfg.Panel.Password))
+	s.secret = h[:]
+	funcs := template.FuncMap{
+		"ago":     ago,
+		"clock":   func(t time.Time) string { return t.Local().Format("15:04:05") },
+		"date":    func(t time.Time) string { return t.Local().Format("02.01 15:04") },
+		"num":     num,
+		"verdict": verdict,
+		"botname": func(r store.Row) string {
+			if r.Bot != "" {
+				return r.Bot
+			}
+			return shortUA(r.UA)
+		},
+		"what":     what,
+		"kindtext": kindText,
+		"pct": func(v, max int) int {
+			if max == 0 {
+				return 0
+			}
+			return v * 100 / max
+		},
+		"left":      func(t time.Time) string { return left(time.Until(t)) },
+		"deg":       func(v int) int { return v * 360 / 100 },
+		"levelname": levelName,
+	}
+	pages, _ := fs.Glob(tmplFS, "tmpl/*.html")
+	for _, p := range pages {
+		name := strings.TrimSuffix(strings.TrimPrefix(p, "tmpl/"), ".html")
+		if name == "layout" {
+			continue
+		}
+		t, err := template.New("layout.html").Funcs(funcs).ParseFS(tmplFS, "tmpl/layout.html", p)
+		if err != nil {
+			return nil, err
+		}
+		s.t[name] = t
+	}
+	return s, nil
+}
+
+// Panel — обработчик для TCP: страницы за паролем, API сайтов за токеном.
+func (s *Server) Panel() http.Handler {
+	m := http.NewServeMux()
+	st, _ := fs.Sub(staticFS, "static")
+	m.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(st))))
+	m.HandleFunc("GET /login", s.loginPage)
+	m.HandleFunc("POST /login", s.login)
+	m.HandleFunc("POST /logout", s.logout)
+	m.HandleFunc("GET /{$}", s.auth(s.summary))
+	m.HandleFunc("GET /feed", s.auth(s.feed))
+	m.HandleFunc("GET /feed/stream", s.auth(s.stream))
+	m.HandleFunc("GET /ip/{ip}", s.auth(s.ipCard))
+	m.HandleFunc("POST /ip/{ip}", s.auth(s.csrf(s.ipAction)))
+	m.HandleFunc("GET /bans", s.auth(s.bans))
+	m.HandleFunc("GET /ssh", s.auth(s.ssh))
+	// API сайтов
+	m.HandleFunc("POST /v1/events", s.site(s.apiEvents))
+	m.HandleFunc("POST /v1/check", s.site(s.apiCheck))
+	m.HandleFunc("GET /v1/ip/{ip}", s.site(s.apiIP))
+	return secure(m)
+}
+
+// Control — обработчик для unix-сокета (только root): управление из CLI.
+func (s *Server) Control() http.Handler {
+	m := http.NewServeMux()
+	m.HandleFunc("GET /api/status", s.apiStatus)
+	m.HandleFunc("POST /api/ban", s.apiBan)
+	m.HandleFunc("POST /api/unban", s.apiUnban)
+	m.HandleFunc("POST /api/allow", s.apiAllow)
+	m.HandleFunc("POST /api/resume", s.apiResume)
+	m.HandleFunc("GET /v1/ip/{ip}", s.apiIP)
+	m.HandleFunc("POST /v1/check", s.apiCheck)
+	return m
+}
+
+func secure(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; form-action 'self'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		h.ServeHTTP(w, r)
+	})
+}
+
+// ---------- вход ----------
+
+func (s *Server) sign(v string) string {
+	m := hmac.New(sha256.New, s.secret)
+	m.Write([]byte(v))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+func (s *Server) session(r *http.Request) string {
+	c, err := r.Cookie("aegis")
+	if err != nil {
+		return ""
+	}
+	exp, sig, ok := strings.Cut(c.Value, ".")
+	if !ok || !hmac.Equal([]byte(sig), []byte(s.sign("s|"+exp))) {
+		return ""
+	}
+	if n, _ := strconv.ParseInt(exp, 10, 64); time.Now().Unix() > n {
+		return ""
+	}
+	return c.Value
+}
+
+func (s *Server) auth(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.E.Cfg.Panel.Password == "" {
+			http.Error(w, "Панель выключена: задайте panel.password в /etc/aegis/aegis.toml", http.StatusForbidden)
+			return
+		}
+		if s.session(r) == "" {
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		}
+		h(w, r)
+	}
+}
+
+func (s *Server) csrfToken(r *http.Request) string { return s.sign("c|" + s.session(r))[:32] }
+
+func (s *Server) csrf(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(s.csrfToken(r))) != 1 {
+			http.Error(w, "Форма устарела, обновите страницу", http.StatusForbidden)
+			return
+		}
+		h(w, r)
+	}
+}
+
+func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
+	s.render(w, r, "login", map[string]any{"Title": "Вход"})
+}
+
+func (s *Server) login(w http.ResponseWriter, r *http.Request) {
+	pw := s.E.Cfg.Panel.Password
+	if pw == "" || subtle.ConstantTimeCompare([]byte(r.FormValue("password")), []byte(pw)) != 1 {
+		time.Sleep(time.Second) // перебор пароля панели — медленно
+		s.render(w, r, "login", map[string]any{"Title": "Вход", "Error": "Неверный пароль"})
+		return
+	}
+	exp := strconv.FormatInt(time.Now().Add(12*time.Hour).Unix(), 10)
+	http.SetCookie(w, &http.Cookie{Name: "aegis", Value: exp + "." + s.sign("s|"+exp), Path: "/", HttpOnly: true,
+		SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https", MaxAge: 12 * 3600})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{Name: "aegis", Value: "", Path: "/", MaxAge: -1})
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+// ---------- страницы ----------
+
+func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, data map[string]any) {
+	data["Page"] = name
+	data["Version"] = Version
+	data["Observe"] = !s.E.Cfg.Enforce()
+	data["Paused"] = s.E.Paused()
+	if s.session(r) != "" {
+		data["CSRF"] = s.csrfToken(r)
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.t[name].Execute(w, data); err != nil {
+		http.Error(w, err.Error(), 500)
+	}
+}
+
+type tile struct {
+	K, V, D string
+	Hot     bool
+	Href    string
+}
+
+func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	day := now.Add(-24 * time.Hour)
+	fails, failIPs := s.S.Count("ssh", "ssh_fail", day)
+	inv, _ := s.S.Count("ssh", "ssh_invalid_user", day)
+	ai := sum(s.S.Hourly("web", "web_hit", now, 24)) // всего веба
+	aiN, aiBots := s.S.CountBot("ai", day)
+	var hum, humanIPs int
+	s.S.DB.QueryRow(`SELECT count(*), count(DISTINCT ip) FROM events WHERE source='web' AND bot_kind='' AND ts>=?`, day.UnixMilli()).Scan(&hum, &humanIPs)
+	active, _ := s.S.Bans(now, true, 100000)
+	var applied, lastHour int
+	for _, b := range active {
+		if b.Applied {
+			applied++
+		}
+		if b.At.After(now.Add(-time.Hour)) {
+			lastHour++
+		}
+	}
+	var fakes int
+	s.S.DB.QueryRow(`SELECT count(*) FROM bans WHERE at>=? AND reason LIKE '%rDNS%'`, day.UnixMilli()).Scan(&fakes)
+	inBan := len(active)
+	banLabel := "В бане"
+	if !s.E.Enforcing() {
+		banLabel = "Был бы бан"
+	}
+	tiles := []tile{
+		{K: "SSH: неверный пароль, сутки", V: num(fails), D: fmt.Sprintf("с %s адресов, ещё %s чужих имён", num(failIPs), num(inv)), Hot: true, Href: "/ssh"},
+		{K: banLabel, V: num(inBan), D: fmt.Sprintf("+%d за час", lastHour), Href: "/bans"},
+		{K: "ИИ-краулеры", V: num(aiN), D: fmt.Sprintf("запросов, %d ботов", aiBots)},
+		{K: "Люди", V: num(humanIPs), D: fmt.Sprintf("адресов, %s запросов", num(hum)), Href: "/feed?bot=human"},
+	}
+	hourly := s.S.Hourly("ssh", "ssh_fail", now, 24)
+	maxH := 0
+	for _, v := range hourly {
+		if v > maxH {
+			maxH = v
+		}
+	}
+	rows, _, _ := s.S.Recent(store.Filter{Limit: 12, MinScore: 1})
+	topBots, _ := topBotsDay(s.S, day)
+	s.render(w, r, "summary", map[string]any{
+		"Title": "Сводка", "Tiles": tiles, "Hourly": hourly, "MaxH": maxH, "Fakes": fakes,
+		"Rows": rows, "Web": ai, "TopBots": topBots, "Tracked": s.E.Tracked(), "Applied": applied,
+	})
+}
+
+func topBotsDay(st *store.Store, since time.Time) ([][2]string, error) {
+	rows, err := st.DB.Query(`SELECT bucket, sum(n) c FROM rollups WHERE source='web' AND hour>=? GROUP BY bucket ORDER BY c DESC`, since.Truncate(time.Hour).Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out [][2]string
+	for rows.Next() {
+		var b string
+		var c int
+		rows.Scan(&b, &c)
+		out = append(out, [2]string{bucketName(b), num(c)})
+	}
+	return out, nil
+}
+
+func (s *Server) feed(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	f := store.Filter{Source: q.Get("src"), Site: q.Get("site"), BotKind: q.Get("bot"), Limit: 100}
+	f.MinScore, _ = strconv.Atoi(q.Get("min"))
+	f.Before, _ = strconv.ParseInt(q.Get("before"), 10, 64)
+	rows, ids, err := s.S.Recent(f)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	var next int64
+	if len(ids) == f.Limit {
+		next = ids[len(ids)-1]
+	}
+	sites, _ := s.S.Top("site", "source='web' AND site<>''", time.Now().Add(-24*time.Hour), 30)
+	s.render(w, r, "feed", map[string]any{"Title": "Кто приходил", "Rows": rows, "F": f, "Next": next, "Sites": sites,
+		"Live": f.Before == 0, "Query": r.URL.RawQuery})
+}
+
+// stream — живая лента: новые события фрагментами HTML по SSE.
+func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "нет потока", 500)
+		return
+	}
+	q := r.URL.Query()
+	minScore, _ := strconv.Atoi(q.Get("min"))
+	src, site, bot := q.Get("src"), q.Get("site"), q.Get("bot")
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	c := s.E.Feed.Subscribe()
+	defer s.E.Feed.Unsubscribe(c)
+	ping := time.NewTicker(25 * time.Second)
+	defer ping.Stop()
+	t := s.t["feed"]
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ping.C:
+			fmt.Fprint(w, ": ping\n\n")
+			fl.Flush()
+		case row := <-c:
+			if row.Score < minScore || (src != "" && row.Source != src) || (site != "" && row.Site != site) {
+				continue
+			}
+			if bot == "human" && row.BotKind != "" || bot != "" && bot != "human" && row.BotKind != bot {
+				continue
+			}
+			var b strings.Builder
+			if err := t.ExecuteTemplate(&b, "row", row); err != nil {
+				continue
+			}
+			fmt.Fprintf(w, "data: %s\n\n", strings.ReplaceAll(b.String(), "\n", ""))
+			fl.Flush()
+		}
+	}
+}
+
+func (s *Server) ipCard(w http.ResponseWriter, r *http.Request) {
+	ip, err := netip.ParseAddr(r.PathValue("ip"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	ip = ip.Unmap()
+	snap := s.E.IPSnapshot(ip)
+	prof, _ := s.S.Profile(ip.String())
+	bans, _ := s.S.IPBans(ip.String())
+	rows, _, _ := s.S.Recent(store.Filter{IP: ip.String(), Limit: 50})
+	if snap.Score == 0 && prof.MaxScore > 0 {
+		snap.Level = score.OK
+	}
+	s.render(w, r, "ip", map[string]any{"Title": ip.String(), "IP": ip.String(), "Snap": snap, "Prof": prof,
+		"Bans": bans, "Rows": rows, "Msg": r.URL.Query().Get("m")})
+}
+
+func (s *Server) ipAction(w http.ResponseWriter, r *http.Request) {
+	ip, err := netip.ParseAddr(r.PathValue("ip"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	ip = ip.Unmap()
+	msg := ""
+	switch r.FormValue("do") {
+	case "ban":
+		var ok bool
+		ok, err = s.E.ManualBan(ip, 0, "вручную из панели")
+		msg = "Бан записан"
+		if ok {
+			msg = "Забанен"
+		}
+	case "unban":
+		err = s.E.Unban(ip)
+		msg = "Бан снят"
+	case "allow":
+		err = s.E.AddAllow(ip.String(), "из панели")
+		msg = "В белом списке"
+	}
+	if err != nil {
+		msg = err.Error()
+	}
+	http.Redirect(w, r, "/ip/"+ip.String()+"?m="+urlq(msg), http.StatusSeeOther)
+}
+
+func (s *Server) bans(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	active, _ := s.S.Bans(now, true, 500)
+	recent, _ := s.S.Bans(now, false, 100)
+	s.render(w, r, "bans", map[string]any{"Title": "Баны", "Active": active, "Recent": recent})
+}
+
+func (s *Server) ssh(w http.ResponseWriter, r *http.Request) {
+	day := time.Now().Add(-24 * time.Hour)
+	top, _ := s.S.Top("ip", "source='ssh' AND kind IN ('ssh_fail','ssh_invalid_user')", day, 20)
+	users, _ := s.S.Top("user", "source='ssh' AND kind IN ('ssh_fail','ssh_invalid_user')", day, 20)
+	logins, _, _ := s.S.Recent(store.Filter{Source: "ssh", Limit: 500})
+	var acc []store.Row
+	for _, l := range logins {
+		if l.Kind == string(event.SSHAccepted) {
+			acc = append(acc, l)
+		}
+	}
+	fails, ips := s.S.Count("ssh", "ssh_fail", day)
+	s.render(w, r, "ssh", map[string]any{"Title": "SSH", "Top": top, "Users": users, "Accepted": acc,
+		"Fails": fails, "IPs": ips, "Hourly": s.S.Hourly("ssh", "ssh_fail", time.Now(), 24)})
+}
+
+// ---------- API ----------
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+
+type ipReq struct {
+	IP   string `json:"ip"`
+	TTL  string `json:"ttl"`
+	Note string `json:"note"`
+}
+
+func readIP(r *http.Request) (ipReq, netip.Addr, error) {
+	var q ipReq
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<16)).Decode(&q); err != nil {
+		return q, netip.Addr{}, err
+	}
+	a, err := netip.ParseAddr(strings.TrimSpace(q.IP))
+	return q, a.Unmap(), err
+}
+
+func (s *Server) apiStatus(w http.ResponseWriter, r *http.Request) {
+	mode := s.E.Cfg.Mode
+	if s.E.Paused() {
+		mode += " (пауза после panic)"
+	}
+	fails, ips := s.S.Count("ssh", "ssh_fail", time.Now().Add(-24*time.Hour))
+	writeJSON(w, 200, map[string]any{
+		"version": Version, "mode": mode, "enforcing": s.E.Enforcing(), "started": s.E.Started,
+		"events": s.E.Events.Load(), "tracked_ips": s.E.Tracked(), "active_bans": s.E.ActiveBans(),
+		"ssh_fail_24h": fails, "ssh_fail_ips_24h": ips, "allow": prefixes(s.E.Allow.Prefixes()),
+	})
+}
+
+func prefixes(ps []netip.Prefix) []string {
+	out := make([]string, len(ps))
+	for i, p := range ps {
+		out[i] = p.String()
+	}
+	return out
+}
+
+func (s *Server) apiBan(w http.ResponseWriter, r *http.Request) {
+	q, ip, err := readIP(r)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	var ttl time.Duration
+	if q.TTL != "" {
+		if ttl, err = time.ParseDuration(q.TTL); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "ttl: " + err.Error()})
+			return
+		}
+	}
+	applied, err := s.E.ManualBan(ip, ttl, q.Note)
+	if err != nil {
+		writeJSON(w, 409, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ip": ip.String(), "applied": applied})
+}
+
+func (s *Server) apiUnban(w http.ResponseWriter, r *http.Request) {
+	_, ip, err := readIP(r)
+	if err == nil {
+		err = s.E.Unban(ip)
+	}
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ip": ip.String(), "unbanned": true})
+}
+
+func (s *Server) apiAllow(w http.ResponseWriter, r *http.Request) {
+	var q ipReq
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<16)).Decode(&q); err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.E.AddAllow(q.IP, q.Note); err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"allowed": q.IP})
+}
+
+func (s *Server) apiResume(w http.ResponseWriter, r *http.Request) {
+	if err := s.E.Resume(); err != nil {
+		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"resumed": true, "enforcing": s.E.Enforcing()})
+}
+
+// site — проверка токена сайта; имя сайта кладётся в заголовок запроса.
+func (s *Server) site(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		for _, a := range s.E.Cfg.API.Sites {
+			if tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(a.Token)) == 1 {
+				r.Header.Set("X-Aegis-Site", a.Name)
+				h(w, r)
+				return
+			}
+		}
+		writeJSON(w, 401, map[string]string{"error": "нужен токен сайта"})
+	}
+}
+
+type siteEvent struct {
+	Site     string `json:"site"`
+	Kind     string `json:"kind"`
+	IP       string `json:"ip"`
+	UA       string `json:"ua"`
+	UserHash string `json:"user_hash"`
+	Action   string `json:"action"`
+}
+
+// apiEvents — POST /v1/events: сайт сообщает о входе, регистрации, боте.
+// Логин не передаётся: только хеш с солью сайта (user_hash), и он не хранится.
+func (s *Server) apiEvents(w http.ResponseWriter, r *http.Request) {
+	var q siteEvent
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<16)).Decode(&q); err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	ip, err := netip.ParseAddr(q.IP)
+	if err != nil || !event.AppKinds[event.Kind(q.Kind)] {
+		writeJSON(w, 400, map[string]string{"error": "нужны ip и kind: login_fail|login_ok|signup|signup_bot|reset|blocked"})
+		return
+	}
+	site := r.Header.Get("X-Aegis-Site")
+	ev := event.Event{Time: time.Now(), Source: event.SourceApp, Kind: event.Kind(q.Kind), IP: ip.Unmap(), Site: site, UA: q.UA}
+	select {
+	case s.E.In <- ev:
+		writeJSON(w, 202, map[string]any{"ok": true})
+	default:
+		writeJSON(w, 503, map[string]string{"error": "очередь полна"})
+	}
+}
+
+// apiCheck — POST /v1/check: что сервер знает об адресе. Ответ сразу из
+// памяти, без DNS и базы: сайт ждёт не дольше 150 мс и при молчании
+// работает по своим правилам (fail-open).
+func (s *Server) apiCheck(w http.ResponseWriter, r *http.Request) {
+	var q siteEvent
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<16)).Decode(&q); err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	ip, err := netip.ParseAddr(q.IP)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": "ip"})
+		return
+	}
+	writeJSON(w, 200, s.check(ip.Unmap(), q.UA))
+}
+
+type checkResp struct {
+	IP      string   `json:"ip"`
+	Score   int      `json:"score"`
+	Level   string   `json:"level"`
+	Advice  string   `json:"advice"` // allow | step_up | deny
+	Reasons []string `json:"reasons"`
+	Banned  bool     `json:"banned"`
+	Own     bool     `json:"own"`
+	Bot     string   `json:"bot,omitempty"`
+	BotKind string   `json:"bot_kind,omitempty"`
+}
+
+func (s *Server) check(ip netip.Addr, ua string) checkResp {
+	sn := s.E.IPSnapshot(ip)
+	c := checkResp{IP: ip.String(), Score: sn.Score, Level: string(sn.Level), Banned: !sn.Banned.IsZero(), Own: sn.Own != "", Reasons: []string{}}
+	if c.Level == "" {
+		c.Level = string(score.OK)
+	}
+	for _, r := range sn.Reasons {
+		c.Reasons = append(c.Reasons, fmt.Sprintf("%s (+%.0f)", r.Text, r.Points))
+	}
+	b := sn.Bot
+	if b.Kind == bots.Human && ua != "" {
+		b = bots.Identify(ua)
+	}
+	c.Bot, c.BotKind = b.Name, string(b.Kind)
+	switch {
+	case c.Own:
+		c.Advice = "allow"
+	case c.Banned || sn.Level == score.Ban:
+		c.Advice = "deny"
+	case sn.Level == score.Limit || sn.Level == score.Watch || sn.BotOK == bots.Fake:
+		c.Advice = "step_up"
+	default:
+		c.Advice = "allow"
+	}
+	return c
+}
+
+func (s *Server) apiIP(w http.ResponseWriter, r *http.Request) {
+	ip, err := netip.ParseAddr(r.PathValue("ip"))
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": "ip"})
+		return
+	}
+	ip = ip.Unmap()
+	prof, _ := s.S.Profile(ip.String())
+	bans, _ := s.S.IPBans(ip.String())
+	writeJSON(w, 200, map[string]any{"check": s.check(ip, ""), "profile": prof, "bans": bans})
+}
+
+// ---------- помощники ----------
+
+func sum(xs []int) int {
+	n := 0
+	for _, x := range xs {
+		n += x
+	}
+	return n
+}
+
+func num(n int) string {
+	s := strconv.Itoa(n)
+	if len(s) <= 4 {
+		return s
+	}
+	var b strings.Builder
+	for i, c := range s {
+		if i > 0 && (len(s)-i)%3 == 0 {
+			b.WriteString(" ")
+		}
+		b.WriteRune(c)
+	}
+	return b.String()
+}
+
+func ago(t time.Time) string {
+	d := time.Since(t)
+	switch {
+	case d < time.Minute:
+		return "только что"
+	case d < time.Hour:
+		return fmt.Sprintf("%d мин назад", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%d ч назад", int(d.Hours()))
+	}
+	return t.Local().Format("02.01.2006")
+}
+
+func left(d time.Duration) string {
+	switch {
+	case d <= 0:
+		return "истёк"
+	case d < time.Hour:
+		return fmt.Sprintf("ещё %d мин", int(d.Minutes())+1)
+	case d < 48*time.Hour:
+		return fmt.Sprintf("ещё %d ч", int(d.Hours()))
+	}
+	return fmt.Sprintf("ещё %d сут", int(d.Hours()/24))
+}
+
+func shortUA(ua string) string {
+	switch {
+	case ua == "" || ua == "-":
+		return "без UA"
+	case strings.Contains(ua, "iPhone"):
+		return "iPhone"
+	case strings.Contains(ua, "Android"):
+		return "Android"
+	case strings.Contains(ua, "Edg/"):
+		return "Edge"
+	case strings.Contains(ua, "Firefox/"):
+		return "Firefox"
+	case strings.Contains(ua, "Chrome/"):
+		return "Chrome"
+	case strings.Contains(ua, "Safari/"):
+		return "Safari"
+	}
+	if len(ua) > 24 {
+		return ua[:24] + "…"
+	}
+	return ua
+}
+
+// what — что сделал гость, одной строкой.
+func what(r store.Row) string {
+	switch r.Source {
+	case "ssh":
+		u := strings.TrimPrefix(r.User, "?")
+		switch r.Kind {
+		case "ssh_fail":
+			return "sshd · пароль " + u
+		case "ssh_invalid_user":
+			return "sshd · нет имени " + u
+		case "ssh_accepted":
+			return "sshd · вошёл " + u
+		}
+		return "sshd · обрыв"
+	case "app":
+		return r.Site + " · " + kindText(r.Kind)
+	}
+	p := r.Path
+	if len(p) > 60 {
+		p = p[:60] + "…"
+	}
+	return r.Site + " " + p
+}
+
+func kindText(k string) string {
+	switch k {
+	case "login_fail":
+		return "неудачный вход"
+	case "login_ok":
+		return "вход"
+	case "signup":
+		return "регистрация"
+	case "signup_bot":
+		return "бот на регистрации"
+	case "reset":
+		return "сброс пароля"
+	case "blocked":
+		return "закрыт сайтом"
+	}
+	return k
+}
+
+type chip struct{ Class, Text string }
+
+func verdict(r store.Row) chip {
+	switch {
+	case r.Score >= 90:
+		return chip{"c-ban", fmt.Sprintf("бан · %d", r.Score)}
+	case r.Score >= 40:
+		return chip{"c-w", fmt.Sprintf("подозр. · %d", r.Score)}
+	case r.Kind == "ssh_accepted":
+		return chip{"c-ok", "вход"}
+	case r.BotKind == "search":
+		return chip{"c-ok", "поисковик"}
+	case r.BotKind == "ai":
+		return chip{"c-ai", "ИИ"}
+	case r.BotKind == "tool":
+		return chip{"c-w", fmt.Sprintf("скрипт · %d", r.Score)}
+	case r.BotKind == "preview":
+		return chip{"c-ok", "превью"}
+	case r.Score > 0:
+		return chip{"c-w", fmt.Sprintf("%d", r.Score)}
+	case r.Source == "web" && r.BotKind == "":
+		return chip{"c-h", "человек"}
+	}
+	return chip{"c-h", "—"}
+}
+
+func levelName(l score.Level) string {
+	switch l {
+	case score.Ban:
+		return "бан"
+	case score.Limit:
+		return "ограничить"
+	case score.Watch:
+		return "наблюдать"
+	}
+	return "норма"
+}
+
+func bucketName(b string) string {
+	switch b {
+	case "human":
+		return "Люди и прочие"
+	case "search":
+		return "Поисковики"
+	case "ai":
+		return "ИИ-краулеры"
+	case "preview":
+		return "Превью ссылок"
+	case "tool":
+		return "Скрипты и сканеры"
+	case "bot":
+		return "Прочие боты"
+	}
+	return b
+}
+
+func urlq(s string) string {
+	r := strings.NewReplacer("%", "%25", "&", "%26", "+", "%2B", " ", "+", "#", "%23", "?", "%3F")
+	return r.Replace(s)
+}

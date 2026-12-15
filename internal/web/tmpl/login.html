@@ -1,0 +1,9 @@
+{{define "content"}}
+<form class="login card" method="post" action="/login">
+  <img src="/static/mark.svg" alt="" class="login-mark">
+  <h1>Aegis</h1>
+  {{with .Error}}<p class="err">{{.}}</p>{{end}}
+  <label>Пароль панели<input type="password" name="password" autocomplete="current-password" required autofocus></label>
+  <button class="btn pri">Войти</button>
+</form>
+{{end}}

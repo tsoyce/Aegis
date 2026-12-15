@@ -1,0 +1,124 @@
+package web
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tsoyce/aegis/internal/config"
+	"github.com/tsoyce/aegis/internal/engine"
+	"github.com/tsoyce/aegis/internal/event"
+	"github.com/tsoyce/aegis/internal/store"
+)
+
+const tok = "0123456789abcdef0123456789abcdef"
+
+func setup(t *testing.T) (*Server, *engine.Engine) {
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	cfg.Panel.Password = "secret"
+	cfg.Allow.CIDRs = []string{"198.51.100.7"}
+	cfg.API.Sites = append(cfg.API.Sites, struct {
+		Name  string `toml:"name"`
+		Token string `toml:"token"`
+	}{"id", tok})
+	st, err := store.Open(cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	e, err := engine.New(cfg, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, e
+}
+
+func TestPanelNeedsLogin(t *testing.T) {
+	s, _ := setup(t)
+	h := s.Panel()
+	for _, p := range []string{"/", "/feed", "/bans", "/ssh", "/ip/192.0.2.1"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", p, nil))
+		if w.Code != http.StatusSeeOther {
+			t.Errorf("%s без входа: %d", p, w.Code)
+		}
+	}
+	// Вход и все страницы рендерятся.
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "/login", strings.NewReader("password=secret"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.ServeHTTP(w, r)
+	c := w.Result().Cookies()
+	if len(c) == 0 {
+		t.Fatal("нет сессии после входа")
+	}
+	for _, p := range []string{"/", "/feed", "/bans", "/ssh", "/ip/192.0.2.1"} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("GET", p, nil)
+		r.AddCookie(c[0])
+		h.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Errorf("%s: %d %s", p, w.Code, w.Body.String())
+		}
+	}
+	// Действие без CSRF отклоняется.
+	w = httptest.NewRecorder()
+	r = httptest.NewRequest("POST", "/ip/192.0.2.1", strings.NewReader("do=ban"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.AddCookie(c[0])
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("бан без CSRF: %d", w.Code)
+	}
+}
+
+func TestSiteAPI(t *testing.T) {
+	s, e := setup(t)
+	h := s.Panel()
+	req := func(path, body, token string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("POST", path, strings.NewReader(body))
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		h.ServeHTTP(w, r)
+		return w
+	}
+	if w := req("/v1/check", `{"ip":"192.0.2.1"}`, ""); w.Code != 401 {
+		t.Fatalf("без токена: %d", w.Code)
+	}
+	if w := req("/v1/check", `{"ip":"192.0.2.1"}`, "чужой"); w.Code != 401 {
+		t.Fatalf("чужой токен: %d", w.Code)
+	}
+	if w := req("/v1/events", `{"kind":"drop_table","ip":"192.0.2.1"}`, tok); w.Code != 400 {
+		t.Fatalf("неизвестный вид: %d", w.Code)
+	}
+	if w := req("/v1/events", `{"kind":"login_fail","ip":"192.0.2.1"}`, tok); w.Code != 202 {
+		t.Fatalf("событие: %d", w.Code)
+	}
+	ev := <-e.In
+	if ev.Site != "id" || ev.Kind != event.AppLoginFail {
+		t.Fatalf("сайт берётся из токена: %+v", ev)
+	}
+	for i := 0; i < 8; i++ {
+		e.Handle(event.Event{Time: time.Now(), Source: event.SourceWeb, Kind: event.WebHit, IP: netip.MustParseAddr("192.0.2.9"), Path: "/x", Status: 200})
+	}
+	e.Handle(event.Event{Time: time.Now(), Source: event.SourceWeb, Kind: event.WebHit, IP: netip.MustParseAddr("192.0.2.9"), Path: "/.env", Status: 404})
+	e.Handle(event.Event{Time: time.Now(), Source: event.SourceWeb, Kind: event.WebHit, IP: netip.MustParseAddr("192.0.2.9"), Path: "/.git/config", Status: 404})
+	w := req("/v1/check", `{"ip":"192.0.2.9"}`, tok)
+	if !strings.Contains(w.Body.String(), `"advice":"step_up"`) {
+		t.Fatalf("две пробы сканера: %s", w.Body)
+	}
+	w = req("/v1/check", `{"ip":"198.51.100.7"}`, tok)
+	if !strings.Contains(w.Body.String(), `"advice":"allow"`) || !strings.Contains(w.Body.String(), `"own":true`) {
+		t.Fatalf("владелец: %s", w.Body)
+	}
+}

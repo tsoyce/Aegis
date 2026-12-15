@@ -1,0 +1,120 @@
+// Package allow — белый список: адреса, которые Aegis не банит никогда.
+//
+// Проверка стоит в двух местах: в оценщике (не копить счёт) и в палаче
+// (последний рубеж перед nft). Ошибка в одном не забанит владельца.
+package allow
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"strings"
+	"sync"
+)
+
+// Встроенные сети: петля, частные, link-local, CGNAT (на нём живут VPN
+// вроде WireGuard/Tailscale), документационные сети не включены.
+var builtin = []string{
+	"127.0.0.0/8", "::1/128",
+	"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+	"100.64.0.0/10",
+	"169.254.0.0/16", "fe80::/10", "fc00::/7",
+}
+
+type List struct {
+	mu  sync.RWMutex
+	pfx []entry
+}
+
+type entry struct {
+	p    netip.Prefix
+	note string
+}
+
+// New собирает список из встроенных сетей, адресов самого сервера и cidrs.
+// Неверная запись — ошибка: лучше не запуститься, чем молча не защитить.
+func New(cidrs []string) (*List, error) {
+	l := &List{}
+	for _, c := range builtin {
+		l.pfx = append(l.pfx, entry{netip.MustParsePrefix(c), "встроено"})
+	}
+	for _, a := range localAddrs() {
+		l.pfx = append(l.pfx, entry{netip.PrefixFrom(a, a.BitLen()), "адрес сервера"})
+	}
+	for _, c := range cidrs {
+		if err := l.Add(c, "конфиг"); err != nil {
+			return nil, err
+		}
+	}
+	return l, nil
+}
+
+// Add добавляет адрес или сеть.
+func (l *List) Add(s, note string) error {
+	p, err := ParsePrefix(s)
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	l.pfx = append(l.pfx, entry{p, note})
+	l.mu.Unlock()
+	return nil
+}
+
+// ParsePrefix понимает и «192.0.2.1», и «192.0.2.0/24».
+func ParsePrefix(s string) (netip.Prefix, error) {
+	s = strings.TrimSpace(s)
+	if !strings.Contains(s, "/") {
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			return netip.Prefix{}, fmt.Errorf("белый список: %q — не адрес", s)
+		}
+		a = a.Unmap()
+		return netip.PrefixFrom(a, a.BitLen()), nil
+	}
+	p, err := netip.ParsePrefix(s)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("белый список: %q — не сеть", s)
+	}
+	return p.Masked(), nil
+}
+
+// Allowed: адрес в белом списке, и почему.
+func (l *List) Allowed(a netip.Addr) (bool, string) {
+	a = a.Unmap()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	for _, e := range l.pfx {
+		if e.p.Contains(a) {
+			return true, e.note
+		}
+	}
+	return false, ""
+}
+
+// Prefixes — копия списка для показа и для nft-набора allow.
+func (l *List) Prefixes() []netip.Prefix {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	out := make([]netip.Prefix, len(l.pfx))
+	for i, e := range l.pfx {
+		out[i] = e.p
+	}
+	return out
+}
+
+func localAddrs() []netip.Addr {
+	var out []netip.Addr
+	as, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	for _, a := range as {
+		if n, ok := a.(*net.IPNet); ok {
+			if ip, ok := netip.AddrFromSlice(n.IP); ok {
+				out = append(out, ip.Unmap())
+			}
+		}
+	}
+	return out
+}

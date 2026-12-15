@@ -1,0 +1,568 @@
+// Package engine связывает датчики, оценщик, палача и хранилище.
+// Состоянием адресов владеет одна горутина; панель читает его под мьютексом.
+package engine
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/tsoyce/aegis/internal/allow"
+	"github.com/tsoyce/aegis/internal/ban"
+	"github.com/tsoyce/aegis/internal/bots"
+	"github.com/tsoyce/aegis/internal/config"
+	"github.com/tsoyce/aegis/internal/event"
+	"github.com/tsoyce/aegis/internal/notify"
+	"github.com/tsoyce/aegis/internal/score"
+	"github.com/tsoyce/aegis/internal/store"
+)
+
+type Engine struct {
+	Cfg      config.Config
+	Scorer   *score.Scorer
+	Allow    *allow.List
+	Banner   *ban.Banner
+	Store    *store.Store
+	Verifier *bots.Verifier
+	Notify   *notify.Telegram
+	Policy   ban.Policy
+	Now      func() time.Time
+
+	In   chan event.Event
+	Feed *Feed
+
+	mu       sync.Mutex // Scorer, banned
+	banned   map[netip.Addr]time.Time
+	verify   chan verifyJob
+	verified chan verifyResult
+	pending  map[netip.Addr]bool
+
+	rows  []store.Row
+	roll  map[store.Rollup]int
+	dirty map[netip.Addr]int // адрес → новых хитов с последней записи профиля
+	quiet map[string]bool
+
+	Events  atomic.Int64 // всего событий с запуска
+	Started time.Time
+}
+
+type verifyJob struct {
+	ip  netip.Addr
+	bot bots.Bot
+}
+
+type verifyResult struct {
+	verifyJob
+	v    bots.Verdict
+	host string
+}
+
+// New собирает движок из конфига. fw=nil — без фаервола (отчёт, тесты).
+func New(cfg config.Config, st *store.Store, fw ban.Firewall) (*Engine, error) {
+	al, err := allow.New(cfg.Allow.CIDRs)
+	if err != nil {
+		return nil, err
+	}
+	if st != nil {
+		extra, _ := st.Allows()
+		for _, a := range extra {
+			al.Add(a[0], a[1])
+		}
+	}
+	sc := score.New()
+	sc.W, sc.T, sc.HalfLife = cfg.Score.Weights, cfg.Score.Thresholds, cfg.Score.HalfLife.Duration
+	sc.Scanner, sc.RateMin, sc.Max404 = cfg.Web.Scanner, cfg.Web.RateMin, cfg.Web.Max404
+	pol := ban.Policy{Memory: cfg.Ban.Memory.Duration}
+	for _, d := range cfg.Ban.Steps {
+		pol.Steps = append(pol.Steps, d.Duration)
+	}
+	e := &Engine{
+		Cfg: cfg, Scorer: sc, Allow: al, Store: st, Verifier: bots.NewVerifier(), Policy: pol,
+		Now: time.Now, In: make(chan event.Event, 8192), Feed: NewFeed(),
+		banned: map[netip.Addr]time.Time{}, verify: make(chan verifyJob, 256),
+		verified: make(chan verifyResult, 256), pending: map[netip.Addr]bool{},
+		roll: map[store.Rollup]int{}, dirty: map[netip.Addr]int{}, quiet: map[string]bool{},
+		Notify: &notify.Telegram{Token: cfg.Telegram.Token, ChatID: cfg.Telegram.ChatID, Every: cfg.Telegram.Every.Duration},
+	}
+	for _, k := range cfg.Telegram.QuietKeys {
+		e.quiet[k] = true
+	}
+	e.Banner = &ban.Banner{Enforce: cfg.Enforce(), FW: fw, Allow: al, Paused: e.Paused}
+	return e, nil
+}
+
+// PanicFile — флаг паузы после `aegis panic`.
+func (e *Engine) PanicFile() string { return filepath.Join(e.Cfg.DataDir, "panic") }
+
+func (e *Engine) Paused() bool {
+	_, err := os.Stat(e.PanicFile())
+	return err == nil
+}
+
+// Enforcing — баны ставятся на самом деле.
+func (e *Engine) Enforcing() bool { return e.Cfg.Enforce() && e.Banner.FW != nil && !e.Paused() }
+
+// Setup создаёт таблицу nft и восстанавливает действующие баны.
+func (e *Engine) Setup() error {
+	now := e.Now()
+	if e.Store != nil {
+		bs, _ := e.Store.Bans(now, true, 100000)
+		e.mu.Lock()
+		for _, b := range bs {
+			if a, err := netip.ParseAddr(b.IP); err == nil && b.Until.After(e.banned[a]) {
+				e.banned[a] = b.Until
+			}
+		}
+		e.mu.Unlock()
+	}
+	if !e.Enforcing() {
+		return nil
+	}
+	if err := e.Banner.FW.Setup(e.Allow.Prefixes()); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	restore := make(map[netip.Addr]time.Time, len(e.banned))
+	for ip, u := range e.banned {
+		restore[ip] = u
+	}
+	e.mu.Unlock()
+	for ip, until := range restore {
+		if ttl := until.Sub(now); ttl > time.Second {
+			if _, err := e.Banner.Ban(ip, ttl); err != nil {
+				log.Printf("восстановление бана %s: %v", ip, err)
+			}
+		}
+	}
+	return nil
+}
+
+// Run — главный цикл до отмены ctx.
+func (e *Engine) Run(ctx context.Context) {
+	e.Started = e.Now()
+	for i := 0; i < 4; i++ {
+		go e.verifier(ctx)
+	}
+	go e.Notify.Run(ctx)
+	flush := time.NewTicker(time.Second)
+	profiles := time.NewTicker(30 * time.Second)
+	hourly := time.NewTicker(time.Hour)
+	defer flush.Stop()
+	defer profiles.Stop()
+	defer hourly.Stop()
+	e.housekeep()
+	for {
+		select {
+		case <-ctx.Done():
+			e.flush()
+			e.flushProfiles()
+			return
+		case ev := <-e.In:
+			e.Handle(ev)
+			if len(e.rows) >= 500 {
+				e.flush()
+			}
+		case r := <-e.verified:
+			e.applyVerdict(r)
+		case <-flush.C:
+			e.flush()
+		case <-profiles.C:
+			e.flushProfiles()
+		case <-hourly.C:
+			e.housekeep()
+		}
+	}
+}
+
+// Handle обрабатывает одно событие (вызывается из Run и из тестов).
+func (e *Engine) Handle(ev event.Event) {
+	e.Events.Add(1)
+	if !ev.IP.IsValid() {
+		return
+	}
+	now := ev.Time
+	if now.IsZero() {
+		now = e.Now()
+		ev.Time = now
+	}
+	own, _ := e.Allow.Allowed(ev.IP)
+
+	e.mu.Lock()
+	var st *score.State
+	var sc float64
+	if !own {
+		st = e.Scorer.Observe(ev)
+		sc = e.Scorer.Score(st, now)
+	}
+	e.mu.Unlock()
+
+	if ev.Kind == event.SSHAccepted {
+		e.login(ev, own)
+	}
+
+	b := bots.Bot{}
+	if ev.Source == event.SourceWeb {
+		if st != nil {
+			b = st.Bot
+		} else {
+			b = bots.Identify(ev.UA)
+		}
+		if st != nil && b.Kind == bots.Search && st.BotOK == bots.Unknown && len(b.Domains) > 0 && !e.pending[ev.IP] {
+			select {
+			case e.verify <- verifyJob{ev.IP, b}:
+				e.pending[ev.IP] = true
+			default: // очередь проверки полна — проверим при следующем запросе
+			}
+		}
+	}
+
+	if st != nil {
+		e.dirty[ev.IP]++
+		if e.Scorer.Level(sc) == score.Ban {
+			e.decide(st, now, sc)
+		}
+	}
+	e.record(ev, b, st, int(sc+0.5))
+}
+
+func (e *Engine) record(ev event.Event, b bots.Bot, st *score.State, sc int) {
+	bucket := ""
+	if ev.Source == event.SourceWeb {
+		bucket = string(b.Kind)
+		if bucket == "" {
+			bucket = "human"
+		}
+	}
+	h := ev.Time.Truncate(time.Hour)
+	e.roll[store.Rollup{Hour: h, Source: string(ev.Source), Kind: string(ev.Kind), Bucket: bucket}]++
+
+	// Сырьё ботов (поисковики, ИИ, превью) не пишем: их считают свёртки.
+	if !e.Cfg.Store.RawBots && sc == 0 && (b.Kind == bots.Search || b.Kind == bots.AI || b.Kind == bots.Preview) {
+		return
+	}
+	r := store.Row{TS: ev.Time, IP: ev.IP.String(), Source: string(ev.Source), Kind: string(ev.Kind),
+		Site: ev.Site, Verb: ev.Verb, Path: ev.Path, Status: ev.Status, UA: ev.UA, User: ev.User,
+		Bot: b.Name, BotKind: string(b.Kind), Score: sc}
+	e.rows = append(e.rows, r)
+	e.Feed.Publish(r)
+}
+
+func (e *Engine) login(ev event.Event, own bool) {
+	if e.Store == nil {
+		return
+	}
+	isNew := e.Store.Login(ev.User, ev.IP.String(), ev.Time)
+	if ev.User != "root" && !(ev.Method == "password") {
+		return
+	}
+	switch {
+	case ev.Method == "password" && ev.User == "root":
+		e.Notify.Now(fmt.Sprintf("⚠ Вход root по паролю с %s. Если это не ты — смени пароль (passwd) и проверь ключи.", ev.IP))
+	case ev.Method == "password":
+		if isNew {
+			e.Notify.Now(fmt.Sprintf("Вход %s по паролю с нового адреса %s.", ev.User, ev.IP))
+		}
+	case isNew && !own && !e.quiet[ev.Key]:
+		e.Notify.Now(fmt.Sprintf("Вход root по ключу с нового адреса %s (%s).", ev.IP, ev.Key))
+	}
+}
+
+// decide — бан (или запись «был бы бан» в режиме наблюдения).
+func (e *Engine) decide(st *score.State, now time.Time, sc float64) {
+	ip := st.IP
+	e.mu.Lock()
+	until, ok := e.banned[ip]
+	e.mu.Unlock()
+	if ok && until.After(now) {
+		return
+	}
+	prev := 0
+	if e.Store != nil {
+		prev = e.Store.BanCount(ip.String(), now.Add(-e.Policy.Memory))
+	}
+	ttl := e.Policy.Next(prev)
+	reasons := e.Scorer.Reasons(st, now)
+	var parts []string
+	for _, r := range reasons {
+		parts = append(parts, fmt.Sprintf("%s (+%.0f)", r.Text, r.Points))
+	}
+	reason := strings.Join(parts, "; ")
+	applied, err := e.Banner.Ban(ip, ttl)
+	if err != nil {
+		log.Printf("бан %s: %v", ip, err)
+		return
+	}
+	e.mu.Lock()
+	e.banned[ip] = now.Add(ttl)
+	e.Scorer.Reset(ip)
+	e.mu.Unlock()
+	if e.Store != nil {
+		e.Store.AddBan(store.Ban{IP: ip.String(), At: now, Until: now.Add(ttl), Score: int(sc + 0.5), Reason: reason, Applied: applied, By: "auto"})
+	}
+	verb := "был бы бан"
+	if applied {
+		verb = "бан"
+	}
+	e.Notify.Digest(fmt.Sprintf("%s %s на %s: %s", verb, ip, human(ttl), first(parts)))
+}
+
+func first(xs []string) string {
+	if len(xs) == 0 {
+		return ""
+	}
+	return xs[0]
+}
+
+func human(d time.Duration) string {
+	switch {
+	case d >= 24*time.Hour && d%(24*time.Hour) == 0:
+		return fmt.Sprintf("%d сут", d/(24*time.Hour))
+	case d >= time.Hour && d%time.Hour == 0:
+		return fmt.Sprintf("%d ч", d/time.Hour)
+	}
+	return fmt.Sprintf("%d мин", d/time.Minute)
+}
+
+func (e *Engine) verifier(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case j := <-e.verify:
+			v, host := e.Verifier.Check(ctx, j.bot, j.ip)
+			select {
+			case e.verified <- verifyResult{j, v, host}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+func (e *Engine) applyVerdict(r verifyResult) {
+	delete(e.pending, r.ip)
+	now := e.Now()
+	switch r.v {
+	case bots.Genuine:
+		e.mu.Lock()
+		e.Scorer.GenuineBot(r.ip, now)
+		e.mu.Unlock()
+	case bots.Fake:
+		if own, _ := e.Allow.Allowed(r.ip); own {
+			return
+		}
+		e.mu.Lock()
+		st := e.Scorer.FakeBot(r.ip, now, r.bot.Name, r.host)
+		sc := e.Scorer.Score(st, now)
+		e.mu.Unlock()
+		if e.Scorer.Level(sc) == score.Ban {
+			e.decide(st, now, sc)
+		}
+	}
+}
+
+// Pending — события, ещё не записанные в хранилище.
+func (e *Engine) Pending() []store.Row { return e.rows }
+
+// Flush пишет накопленное в хранилище (для отчёта и тестов).
+func (e *Engine) Flush() { e.flush() }
+
+func (e *Engine) flush() {
+	if e.Store == nil || (len(e.rows) == 0 && len(e.roll) == 0) {
+		e.rows = e.rows[:0]
+		return
+	}
+	if err := e.Store.Batch(e.rows, e.roll); err != nil {
+		log.Printf("запись событий: %v", err)
+	}
+	e.rows = e.rows[:0]
+	e.roll = map[store.Rollup]int{}
+}
+
+func (e *Engine) flushProfiles() {
+	if e.Store == nil || len(e.dirty) == 0 {
+		return
+	}
+	now := e.Now()
+	ps := make([]store.Profile, 0, len(e.dirty))
+	e.mu.Lock()
+	for ip, n := range e.dirty {
+		st := e.Scorer.Get(ip)
+		if st == nil {
+			continue
+		}
+		var rs []string
+		for _, r := range e.Scorer.Reasons(st, now) {
+			rs = append(rs, r.Text)
+		}
+		var sites []string
+		for s := range st.Sites {
+			sites = append(sites, s)
+		}
+		sort.Strings(sites)
+		if len(sites) > 10 {
+			sites = sites[:10]
+		}
+		ps = append(ps, store.Profile{IP: ip.String(), FirstSeen: st.FirstSeen, LastSeen: st.LastSeen, Hits: n,
+			MaxScore: int(e.Scorer.Score(st, now) + 0.5), Bot: st.Bot.Name, BotKind: string(st.Bot.Kind),
+			BotOK: int(st.BotOK), Sites: strings.Join(sites, " "), Reasons: strings.Join(rs, "; ")})
+	}
+	e.mu.Unlock()
+	e.dirty = map[netip.Addr]int{}
+	if err := e.Store.SaveProfiles(ps); err != nil {
+		log.Printf("профили: %v", err)
+	}
+}
+
+func (e *Engine) housekeep() {
+	now := e.Now()
+	e.mu.Lock()
+	e.Scorer.Prune(now, false)
+	for ip, u := range e.banned {
+		if u.Before(now) {
+			delete(e.banned, ip)
+		}
+	}
+	e.mu.Unlock()
+	if e.Store != nil {
+		if err := e.Store.Retain(now, e.Cfg.Store.Events.Duration, e.Cfg.Store.Profiles.Duration, e.Cfg.Store.Rollups.Duration); err != nil {
+			log.Printf("обрезка хранилища: %v", err)
+		}
+	}
+}
+
+// Snapshot — то, что панель показывает о живом адресе.
+type Snapshot struct {
+	Score   int
+	Level   score.Level
+	Reasons []score.Reason
+	Bot     bots.Bot
+	BotOK   bots.Verdict
+	Hits    int
+	Banned  time.Time
+	Own     string
+}
+
+func (e *Engine) IPSnapshot(ip netip.Addr) Snapshot {
+	now := e.Now()
+	var s Snapshot
+	if ok, why := e.Allow.Allowed(ip); ok {
+		s.Own = why
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if u, ok := e.banned[ip]; ok && u.After(now) {
+		s.Banned = u
+	}
+	st := e.Scorer.Get(ip)
+	if st == nil {
+		return s
+	}
+	sc := e.Scorer.Score(st, now)
+	s.Score, s.Level = int(sc+0.5), e.Scorer.Level(sc)
+	s.Reasons = e.Scorer.Reasons(st, now)
+	s.Bot, s.BotOK, s.Hits = st.Bot, st.BotOK, st.Hits
+	return s
+}
+
+// ManualBan — бан из панели или CLI. ttl=0 — по лестнице сроков.
+func (e *Engine) ManualBan(ip netip.Addr, ttl time.Duration, note string) (bool, error) {
+	now := e.Now()
+	if ttl <= 0 {
+		ttl = e.Policy.Next(e.Store.BanCount(ip.String(), now.Add(-e.Policy.Memory)))
+	}
+	applied, err := e.Banner.Ban(ip, ttl)
+	if err != nil {
+		return false, err
+	}
+	e.mu.Lock()
+	e.banned[ip] = now.Add(ttl)
+	e.mu.Unlock()
+	if note == "" {
+		note = "вручную"
+	}
+	_, err = e.Store.AddBan(store.Ban{IP: ip.String(), At: now, Until: now.Add(ttl), Reason: note, Applied: applied, By: "manual"})
+	return applied, err
+}
+
+// Unban снимает бан и сбрасывает счёт.
+func (e *Engine) Unban(ip netip.Addr) error {
+	now := e.Now()
+	e.mu.Lock()
+	delete(e.banned, ip)
+	e.Scorer.Reset(ip)
+	e.mu.Unlock()
+	if err := e.Banner.Unban(ip); err != nil && e.Enforcing() {
+		return err
+	}
+	return e.Store.LiftBan(ip.String(), now)
+}
+
+// AddAllow — в белый список навсегда: снимает бан и обновляет nft.
+func (e *Engine) AddAllow(cidr, note string) error {
+	p, err := allow.ParsePrefix(cidr)
+	if err != nil {
+		return err
+	}
+	if note == "" {
+		note = "вручную"
+	}
+	if err := e.Store.AddAllow(p.String(), note, e.Now()); err != nil {
+		return err
+	}
+	e.Allow.Add(p.String(), note)
+	if p.IsSingleIP() {
+		e.Unban(p.Addr())
+	}
+	if e.Enforcing() {
+		return e.Setup()
+	}
+	return nil
+}
+
+// Panic снимает все правила Aegis и ставит паузу до `aegis resume`.
+func Panic(cfg config.Config, fw ban.Firewall) error {
+	os.MkdirAll(cfg.DataDir, 0o700)
+	if err := os.WriteFile(filepath.Join(cfg.DataDir, "panic"), []byte(time.Now().Format(time.RFC3339)+"\n"), 0o600); err != nil {
+		log.Printf("флаг паузы: %v", err)
+	}
+	if fw == nil {
+		return nil
+	}
+	return fw.Teardown()
+}
+
+// Resume снимает паузу и заново ставит таблицу и баны.
+func (e *Engine) Resume() error {
+	os.Remove(e.PanicFile())
+	return e.Setup()
+}
+
+// ActiveBans — число действующих банов в памяти.
+func (e *Engine) ActiveBans() int {
+	now := e.Now()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	n := 0
+	for _, u := range e.banned {
+		if u.After(now) {
+			n++
+		}
+	}
+	return n
+}
+
+// Tracked — адресов в памяти оценщика.
+func (e *Engine) Tracked() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.Scorer.Len()
+}

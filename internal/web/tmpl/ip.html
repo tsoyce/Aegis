@@ -1,0 +1,34 @@
+{{define "content"}}
+{{with .Msg}}<p class="banner ok">{{.}}</p>{{end}}
+<div class="ipcard">
+  <div class="gauge" style="--deg:{{deg .Snap.Score}}deg"><span>{{.Snap.Score}}</span></div>
+  <div>
+    <h1 class="ip big">{{.IP}}</h1>
+    <p class="mute">{{levelname .Snap.Level}}{{with .Snap.Bot.Name}} · {{.}}{{end}}{{if .Snap.Own}} · свой ({{.Snap.Own}}){{end}}{{if not .Snap.Banned.IsZero}} · в бане, {{left .Snap.Banned}}{{end}}</p>
+    <ul class="why">
+      {{range .Snap.Reasons}}<li>{{.Text}}{{if gt .Count 1}} ×{{.Count}}{{end}}<b>+{{printf "%.0f" .Points}}</b></li>{{else}}<li class="mute">Причин для подозрений сейчас нет.</li>{{end}}
+    </ul>
+    <form method="post" class="acts">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      {{if .Snap.Banned.IsZero}}<button class="btn pri" name="do" value="ban" {{if .Snap.Own}}disabled{{end}}>Бан</button>{{else}}<button class="btn" name="do" value="unban">Снять бан</button>{{end}}
+      {{if not .Snap.Own}}<button class="btn" name="do" value="allow">В белый список</button>{{end}}
+    </form>
+  </div>
+</div>
+{{if .Prof.IP}}
+<div class="card facts">
+  <div><span class="k">Впервые</span>{{date .Prof.FirstSeen}}</div>
+  <div><span class="k">Последний раз</span>{{date .Prof.LastSeen}}</div>
+  <div><span class="k">Запросов</span>{{num .Prof.Hits}}</div>
+  <div><span class="k">Макс. счёт</span>{{.Prof.MaxScore}}</div>
+  {{with .Prof.Sites}}<div class="w"><span class="k">Сайты</span>{{.}}</div>{{end}}
+</div>
+{{end}}
+{{if .Bans}}
+<h2>Баны</h2>
+<div class="card list">{{range .Bans}}<div class="li"><span>{{date .At}}</span><span>{{if .Applied}}бан{{else}}был бы бан{{end}} · {{.By}}</span><span class="mute grow">{{.Reason}}</span></div>{{end}}</div>
+{{end}}
+<h2>История</h2>
+<div class="card rows">{{range .Rows}}{{template "row" .}}{{else}}<p class="mute">Записей нет (боты-краулеры хранятся только счётчиками).</p>{{end}}</div>
+{{end}}
+{{define "row"}}<div class="row"><span class="t mute">{{date .TS}}</span><span class="s">{{what .}}{{if .Status}} · {{.Status}}{{end}}</span><span class="u mute">{{botname .}}</span>{{with verdict .}}<span class="chip {{.Class}}">{{.Text}}</span>{{end}}</div>{{end}}

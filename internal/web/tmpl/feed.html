@@ -1,0 +1,22 @@
+{{define "content"}}
+<h1>Кто приходил</h1>
+<form class="filters" method="get" action="/feed">
+  <select name="src" aria-label="Источник"><option value="">Всё</option><option value="web" {{if eq .F.Source "web"}}selected{{end}}>Сайты</option><option value="ssh" {{if eq .F.Source "ssh"}}selected{{end}}>SSH</option><option value="app" {{if eq .F.Source "app"}}selected{{end}}>События сайтов</option></select>
+  <select name="site" aria-label="Сайт"><option value="">Все сайты</option>{{$s := .F.Site}}{{range .Sites}}<option {{if eq (index . 0) $s}}selected{{end}}>{{index . 0}}</option>{{end}}</select>
+  <select name="bot" aria-label="Кто"><option value="">Все гости</option>
+    {{$b := .F.BotKind}}
+    <option value="human" {{if eq $b "human"}}selected{{end}}>Люди</option>
+    <option value="tool" {{if eq $b "tool"}}selected{{end}}>Скрипты</option>
+    <option value="bot" {{if eq $b "bot"}}selected{{end}}>Прочие боты</option>
+    <option value="search" {{if eq $b "search"}}selected{{end}}>Поисковики</option>
+    <option value="ai" {{if eq $b "ai"}}selected{{end}}>ИИ</option>
+  </select>
+  <select name="min" aria-label="Счёт"><option value="0">Любой счёт</option><option value="1" {{if eq .F.MinScore 1}}selected{{end}}>Со счётом</option><option value="40" {{if eq .F.MinScore 40}}selected{{end}}>От 40</option><option value="90" {{if eq .F.MinScore 90}}selected{{end}}>Бан</option></select>
+  <button class="btn">Показать</button>
+</form>
+<div class="card rows" id="feed"{{if .Live}} data-stream="/feed/stream?{{.Query}}"{{end}}>
+  {{range .Rows}}{{template "row" .}}{{else}}<p class="mute">Никого.</p>{{end}}
+</div>
+{{if .Next}}<a class="btn more" href="/feed?{{.Query}}&before={{.Next}}">Раньше</a>{{end}}
+{{end}}
+{{define "row"}}<a class="row" href="/ip/{{.IP}}"><span class="t mute">{{clock .TS}}</span><span class="ip">{{.IP}}</span><span class="s">{{what .}}</span><span class="u mute">{{botname .}}</span>{{with verdict .}}<span class="chip {{.Class}}">{{.Text}}</span>{{end}}</a>{{end}}

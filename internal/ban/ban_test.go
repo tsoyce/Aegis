@@ -1,0 +1,87 @@
+package ban
+
+import (
+	"errors"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tsoyce/aegis/internal/allow"
+)
+
+type rec struct{ scripts []string }
+
+func (r *rec) run(s string) error { r.scripts = append(r.scripts, s); return nil }
+
+func TestPolicy(t *testing.T) {
+	p := DefaultPolicy()
+	want := []time.Duration{10 * time.Minute, time.Hour, 24 * time.Hour, 168 * time.Hour, 168 * time.Hour}
+	for i, w := range want {
+		if got := p.Next(i); got != w {
+			t.Errorf("бан №%d: %v, ждали %v", i+1, got, w)
+		}
+	}
+}
+
+func TestOwnerNeverBanned(t *testing.T) {
+	al, _ := allow.New([]string{"198.51.100.7", "2001:db8:1::/48"})
+	r := &rec{}
+	b := &Banner{Enforce: true, FW: &NFT{Table: "aegis", Run: r.run}, Allow: al}
+	for _, s := range []string{"198.51.100.7", "2001:db8:1::5", "127.0.0.1", "::ffff:198.51.100.7"} {
+		ok, err := b.Ban(netip.MustParseAddr(s), time.Hour)
+		if ok || !errors.Is(err, ErrAllowed) {
+			t.Errorf("%s: забанен (ok=%v err=%v)", s, ok, err)
+		}
+	}
+	if len(r.scripts) != 0 {
+		t.Fatalf("nft вызван для белого списка: %q", r.scripts)
+	}
+}
+
+func TestObserveModeDoesNotTouchFirewall(t *testing.T) {
+	al, _ := allow.New(nil)
+	r := &rec{}
+	b := &Banner{Enforce: false, FW: &NFT{Table: "aegis", Run: r.run}, Allow: al}
+	ok, err := b.Ban(netip.MustParseAddr("192.0.2.1"), time.Hour)
+	if ok || err != nil || len(r.scripts) != 0 {
+		t.Fatalf("наблюдение тронуло фаервол: ok=%v err=%v %q", ok, err, r.scripts)
+	}
+	paused := true
+	b = &Banner{Enforce: true, FW: &NFT{Table: "aegis", Run: r.run}, Allow: al, Paused: func() bool { return paused }}
+	if ok, _ := b.Ban(netip.MustParseAddr("192.0.2.1"), time.Hour); ok || len(r.scripts) != 0 {
+		t.Fatal("после panic бан всё равно поставлен")
+	}
+	paused = false
+	if ok, _ := b.Ban(netip.MustParseAddr("192.0.2.1"), time.Hour); !ok || len(r.scripts) != 1 {
+		t.Fatal("в боевом режиме бан не поставлен")
+	}
+	if !strings.Contains(r.scripts[0], "ban4 { 192.0.2.1 timeout 3600s }") {
+		t.Fatalf("скрипт: %s", r.scripts[0])
+	}
+}
+
+func TestSetupScript(t *testing.T) {
+	r := &rec{}
+	n := &NFT{Table: "aegis", Run: r.run}
+	if err := n.Setup([]netip.Prefix{
+		netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("100.70.1.1/32"),
+		netip.MustParsePrefix("2001:db8::/32"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := r.scripts[0]
+	for _, want := range []string{"delete table inet aegis", "elements = { 100.64.0.0/10 }", "elements = { 2001:db8::/32 }",
+		"flags timeout", "priority -5; policy accept", "ip saddr @allow4 return", "ip saddr @ban4 counter drop"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("в скрипте нет %q:\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, "accept\n") && strings.Count(s, "accept") > 1 {
+		t.Error("таблица Aegis не должна ничего явно разрешать")
+	}
+	n.Teardown()
+	if !strings.Contains(r.scripts[1], "delete table inet aegis") {
+		t.Fatal("panic не удаляет таблицу")
+	}
+}

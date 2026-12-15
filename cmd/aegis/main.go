@@ -1,0 +1,348 @@
+// aegis — сторож сервера: агент (aegis run) и команды управления.
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/tsoyce/aegis/deploy"
+	"github.com/tsoyce/aegis/internal/ban"
+	"github.com/tsoyce/aegis/internal/config"
+	"github.com/tsoyce/aegis/internal/engine"
+	"github.com/tsoyce/aegis/internal/report"
+	"github.com/tsoyce/aegis/internal/sensor"
+	"github.com/tsoyce/aegis/internal/store"
+	"github.com/tsoyce/aegis/internal/web"
+)
+
+var version = "dev"
+
+const sock = "/run/aegis/aegis.sock"
+
+const usage = `aegis — сторож сервера
+
+  aegis run                 агент (запускает systemd)
+  aegis status              что делает агент
+  aegis report [-since 24h] отчёт по логам без агента: кто ломится, кого забанил бы
+  aegis ban IP [-for 1h]    забанить вручную
+  aegis unban IP            снять бан
+  aegis allow IP|СЕТЬ       в белый список навсегда
+  aegis panic               снять ВСЕ правила Aegis за секунду и поставить паузу
+  aegis resume              снять паузу
+  aegis check               проверить конфиг
+  aegis install             установить (systemd, режим наблюдения)
+  aegis uninstall [-purge]  удалить и вернуть сервер как было
+  aegis version
+
+Общий флаг: -c /etc/aegis/aegis.toml
+`
+
+func main() {
+	log.SetFlags(0)
+	if len(os.Args) < 2 {
+		fmt.Print(usage)
+		os.Exit(2)
+	}
+	cmd, args := os.Args[1], os.Args[2:]
+	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
+	cfgPath := fs.String("c", config.DefaultPath, "файл настроек")
+	since := fs.Duration("since", 24*time.Hour, "период отчёта")
+	dur := fs.Duration("for", 0, "срок бана (по умолчанию — по лестнице)")
+	purge := fs.Bool("purge", false, "удалить и настройки, и данные")
+	note := fs.String("note", "", "заметка")
+	// Флаги можно ставить и после аргумента: aegis ban 192.0.2.1 -for 1h
+	var pos []string
+	for len(args) > 0 {
+		fs.Parse(args)
+		args = fs.Args()
+		if len(args) > 0 {
+			pos = append(pos, args[0])
+			args = args[1:]
+		}
+	}
+	web.Version = version
+
+	load := func() config.Config {
+		c, err := config.Load(*cfgPath)
+		if err != nil {
+			log.Fatalf("конфиг: %v", err)
+		}
+		return c
+	}
+	arg := func() string {
+		if len(pos) < 1 {
+			log.Fatalf("нужен адрес: aegis %s IP", cmd)
+		}
+		return pos[0]
+	}
+
+	switch cmd {
+	case "run":
+		run(load())
+	case "status":
+		call("GET", "/api/status", nil)
+	case "report":
+		c := load()
+		if err := report.Run(context.Background(), c, report.Options{Since: *since}, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+	case "ban":
+		call("POST", "/api/ban", map[string]string{"ip": arg(), "ttl": durStr(*dur), "note": *note})
+	case "unban":
+		call("POST", "/api/unban", map[string]string{"ip": arg()})
+	case "allow":
+		call("POST", "/api/allow", map[string]string{"ip": arg(), "note": *note})
+	case "panic":
+		c := load()
+		start := time.Now()
+		if err := engine.Panic(c, ban.NewNFT()); err != nil {
+			log.Fatalf("panic: %v", err)
+		}
+		fmt.Printf("Правила Aegis сняты за %s. Агент на паузе: баны только записываются.\nВернуть: aegis resume\n", time.Since(start).Round(time.Millisecond))
+	case "resume":
+		call("POST", "/api/resume", nil)
+	case "check":
+		c := load()
+		if _, err := regexp.Compile(c.Web.SiteFrom); err != nil {
+			log.Fatalf("web.site_from: %v", err)
+		}
+		re := regexp.MustCompile(c.Web.SiteFrom)
+		w := &sensor.Web{Globs: c.Web.Logs, Exclude: c.Web.Exclude, SiteFrom: re}
+		fs := w.Files()
+		fmt.Printf("Конфиг в порядке. Режим: %s. Логов сайтов: %d.\n", c.Mode, len(fs))
+		for i, f := range fs {
+			if i == 5 {
+				fmt.Printf("  … и ещё %d\n", len(fs)-5)
+				break
+			}
+			fmt.Printf("  %s → %s\n", f, w.SiteOf(f))
+		}
+	case "install":
+		install(*cfgPath)
+	case "uninstall":
+		uninstall(*cfgPath, *purge)
+	case "version", "-v", "--version":
+		fmt.Println("aegis", version)
+	default:
+		fmt.Print(usage)
+		os.Exit(2)
+	}
+}
+
+func durStr(d time.Duration) string {
+	if d == 0 {
+		return ""
+	}
+	return d.String()
+}
+
+func run(cfg config.Config) {
+	log.SetFlags(log.LstdFlags)
+	st, err := store.Open(cfg.DataDir)
+	if err != nil {
+		log.Fatalf("хранилище: %v", err)
+	}
+	defer st.Close()
+	e, err := engine.New(cfg, st, ban.NewNFT())
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := e.Setup(); err != nil {
+		log.Fatalf("nftables: %v", err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	// Датчики.
+	go func() {
+		for ctx.Err() == nil {
+			var err error
+			if cfg.SSH.Source == "journald" {
+				err = sensor.SSHJournald(ctx, true, time.Time{}, e.In)
+			} else {
+				err = sensor.SSHFile(ctx, cfg.SSH.Source, false, e.In)
+			}
+			if ctx.Err() == nil {
+				log.Printf("датчик SSH остановился (%v), перезапуск через 5 с", err)
+				time.Sleep(5 * time.Second)
+			}
+		}
+	}()
+	re, err := regexp.Compile(cfg.Web.SiteFrom)
+	if err != nil {
+		log.Fatalf("web.site_from: %v", err)
+	}
+	ws := &sensor.Web{Globs: cfg.Web.Logs, Exclude: cfg.Web.Exclude, SiteFrom: re}
+	go ws.Run(ctx, e.In)
+
+	srv, err := web.New(e)
+	if err != nil {
+		log.Fatal(err)
+	}
+	// Управление: unix-сокет только для root.
+	os.MkdirAll(filepath.Dir(sock), 0o700)
+	os.Remove(sock)
+	ul, err := net.Listen("unix", sock)
+	if err != nil {
+		log.Fatalf("сокет: %v", err)
+	}
+	os.Chmod(sock, 0o600)
+	go (&http.Server{Handler: srv.Control(), ReadHeaderTimeout: 5 * time.Second}).Serve(ul)
+	// Панель и API сайтов.
+	if cfg.Panel.Listen != "" {
+		hs := &http.Server{Addr: cfg.Panel.Listen, Handler: srv.Panel(), ReadHeaderTimeout: 5 * time.Second}
+		go func() {
+			if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("панель: %v", err)
+			}
+		}()
+		go func() { <-ctx.Done(); hs.Close() }()
+	}
+	mode := "наблюдение: никого не банит"
+	if e.Enforcing() {
+		mode = "боевой: банит"
+	} else if e.Paused() {
+		mode = "пауза после panic"
+	}
+	log.Printf("aegis %s запущен, режим — %s; белый список: %d записей", version, mode, len(e.Allow.Prefixes()))
+	e.Run(ctx)
+	ul.Close()
+	log.Printf("aegis остановлен")
+}
+
+// call — запрос к агенту через unix-сокет.
+func call(method, path string, body any) {
+	c := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+		}}}
+	var rd io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	}
+	req, _ := http.NewRequest(method, "http://aegis"+path, rd)
+	resp, err := c.Do(req)
+	if err != nil {
+		log.Fatalf("агент не отвечает (%v). Он запущен? systemctl status aegis", err)
+	}
+	defer resp.Body.Close()
+	var v any
+	json.NewDecoder(resp.Body).Decode(&v)
+	out, _ := json.MarshalIndent(v, "", "  ")
+	fmt.Println(string(out))
+	if resp.StatusCode >= 300 {
+		os.Exit(1)
+	}
+}
+
+const (
+	binPath  = "/usr/local/bin/aegis"
+	unitPath = "/etc/systemd/system/aegis.service"
+)
+
+func must(err error, what string) {
+	if err != nil {
+		log.Fatalf("%s: %v", what, err)
+	}
+}
+
+func sh(name string, args ...string) error {
+	c := exec.Command(name, args...)
+	c.Stdout, c.Stderr = os.Stdout, os.Stderr
+	return c.Run()
+}
+
+// install ставит агента в режиме наблюдения. Существующий конфиг не трогает.
+func install(cfgPath string) {
+	if os.Geteuid() != 0 {
+		log.Fatal("нужен root")
+	}
+	if _, err := exec.LookPath("nft"); err != nil {
+		log.Fatal("нет nft (пакет nftables) — без него банить нечем")
+	}
+	self, err := os.Executable()
+	must(err, "путь к себе")
+	if self != binPath {
+		b, err := os.ReadFile(self)
+		must(err, "чтение бинарника")
+		must(os.WriteFile(binPath+".new", b, 0o755), "запись бинарника")
+		must(os.Rename(binPath+".new", binPath), "замена бинарника")
+	}
+	must(os.MkdirAll(filepath.Dir(cfgPath), 0o700), "каталог настроек")
+	if _, err := os.Stat(cfgPath); os.IsNotExist(err) {
+		conf := string(deploy.Config)
+		var allow []string
+		// Адрес SSH-сессии установщика — в белый список, чтобы не забанить себя.
+		if f := strings.Fields(os.Getenv("SSH_CONNECTION")); len(f) > 0 {
+			allow = append(allow, fmt.Sprintf("  %q, # адрес SSH-сессии при установке", f[0]))
+		}
+		conf = strings.Replace(conf, "cidrs = [\n", "cidrs = [\n"+strings.Join(append(allow, ""), "\n"), 1)
+		pw := randHex(12)
+		conf = strings.Replace(conf, "password = \"\"", fmt.Sprintf("password = %q", pw), 1)
+		must(os.WriteFile(cfgPath, []byte(conf), 0o600), "запись конфига")
+		fmt.Printf("Конфиг: %s (режим наблюдения).\nПароль панели: %s\n", cfgPath, pw)
+		if len(allow) > 0 {
+			fmt.Println("В белый список добавлен адрес этой SSH-сессии.")
+		}
+	} else {
+		fmt.Printf("Конфиг %s уже есть — не трогаю.\n", cfgPath)
+	}
+	if _, err := config.Load(cfgPath); err != nil {
+		log.Fatalf("конфиг: %v", err)
+	}
+	must(os.WriteFile(unitPath, deploy.Unit, 0o644), "юнит systemd")
+	must(sh("systemctl", "daemon-reload"), "systemctl daemon-reload")
+	must(sh("systemctl", "enable", "--now", "aegis"), "запуск")
+	fmt.Println("Готово. Проверка: aegis status; журнал: journalctl -u aegis -f")
+	fmt.Println("Панель: ssh -L 8790:127.0.0.1:8790 root@<сервер>, затем http://127.0.0.1:8790")
+	fmt.Println("Откат одной командой: aegis uninstall")
+}
+
+// uninstall возвращает сервер в исходное состояние.
+func uninstall(cfgPath string, purge bool) {
+	if os.Geteuid() != 0 {
+		log.Fatal("нужен root")
+	}
+	sh("systemctl", "disable", "--now", "aegis")
+	if err := ban.NewNFT().Teardown(); err != nil {
+		log.Printf("nft: %v", err)
+	}
+	os.Remove(unitPath)
+	sh("systemctl", "daemon-reload")
+	os.Remove(sock)
+	if purge {
+		c, _ := config.Load(cfgPath)
+		os.RemoveAll(c.DataDir)
+		os.RemoveAll(filepath.Dir(cfgPath))
+		fmt.Println("Настройки и данные удалены.")
+	} else {
+		fmt.Printf("Настройки (%s) и данные оставлены; удалить всё: aegis uninstall -purge\n", filepath.Dir(cfgPath))
+	}
+	os.Remove(binPath)
+	fmt.Println("Aegis удалён, его правила nftables сняты.")
+}
+
+func randHex(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
