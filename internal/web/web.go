@@ -134,7 +134,7 @@ func (s *Server) Panel() http.Handler {
 	m.HandleFunc("GET /.well-known/sso-portal.json", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		writeJSON(w, 200, map[string]any{"sso_portal": 1, "name": "Aegis",
-			"branding": map[string]string{"accent": "#FF3E6C", "logo": "/static/logo.png", "tagline": "Сторож сервера"}})
+			"branding": map[string]string{"accent": "#FF3E6C", "logo": "/static/logo.png", "tagline": "Страж сервера"}})
 	})
 	m.HandleFunc("GET /login", s.loginPage)
 	m.HandleFunc("POST /login", s.login)
@@ -670,7 +670,7 @@ func (s *Server) ssh(w http.ResponseWriter, r *http.Request) {
 		"Fails": fails, "IPs": ips, "Hourly": s.S.Hourly("ssh", "ssh_fail", time.Now(), 24)})
 }
 
-// v0.3: экран «Здоровье» — сам сторож: датчики, очередь, память, диск,
+// v0.3: экран «Здоровье» — сам страж: датчики, очередь, память, диск,
 // связи; ниже журнал действий людей.
 
 type hrow struct {

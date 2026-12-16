@@ -1,4 +1,4 @@
-// aegis — сторож сервера: агент (aegis run) и команды управления.
+// aegis — страж сервера: агент (aegis run) и команды управления.
 package main
 
 import (
@@ -40,7 +40,7 @@ var version = "dev"
 
 const sock = "/run/aegis/aegis.sock"
 
-const usage = `aegis — сторож сервера
+const usage = `aegis — страж сервера
 
   aegis run                 агент (запускает systemd)
   aegis status              что делает агент

@@ -1,5 +1,5 @@
 [Unit]
-Description=Aegis — сторож сервера
+Description=Aegis — страж сервера
 Documentation=https://github.com/tsoyce/aegis
 After=network-online.target systemd-journald.service
 Wants=network-online.target
@@ -14,7 +14,7 @@ RuntimeDirectoryMode=0700
 StateDirectory=aegis
 StateDirectoryMode=0700
 
-# Бюджет: до 150 МБ памяти и четверть одного ядра; сторож уступает сайтам.
+# Бюджет: до 150 МБ памяти и четверть одного ядра; страж уступает сайтам.
 Environment=GOMEMLIMIT=120MiB
 MemoryHigh=150M
 MemoryMax=200M

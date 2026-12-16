@@ -1,4 +1,4 @@
-# Aegis — сторож сервера
+# Aegis — страж сервера
 
 [English](README.en.md)
 
