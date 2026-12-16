@@ -1,9 +1,17 @@
 {{define "content"}}
-<form class="login card" method="post" action="/login">
+<div class="login card">
   <img src="/static/mark.svg" alt="" class="login-mark">
   <h1>Aegis</h1>
   {{with .Error}}<p class="err">{{.}}</p>{{end}}
-  <label>Пароль панели<input type="password" name="password" autocomplete="current-password" required autofocus></label>
-  <button class="btn pri">Войти</button>
-</form>
+  {{with .SSO}}<a class="btn pri" href="/sso/start">Войти через {{.}}</a>{{end}}
+  {{if .SSONotInstalled}}<p class="mute">Вход через SSO ещё не подключён: откройте ссылку установки портала из админки провайдера.</p>{{end}}
+  {{if .Password}}
+    {{if .SSO}}<details><summary class="mute">Войти паролем</summary>{{end}}
+    <form method="post" action="/login" class="pw">
+      <label>Пароль панели<input type="password" name="password" autocomplete="current-password" required {{if not .SSO}}autofocus{{end}}></label>
+      <button class="btn{{if not .SSO}} pri{{end}}">Войти</button>
+    </form>
+    {{if .SSO}}</details>{{end}}
+  {{end}}
+</div>
 {{end}}

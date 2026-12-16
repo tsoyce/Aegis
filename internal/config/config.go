@@ -75,6 +75,14 @@ type Config struct {
 		Password string `toml:"password"`
 	} `toml:"panel"`
 
+	// Вход в панель через OIDC-провайдер. Пусто — только пароль.
+	SSO struct {
+		Issuer string `toml:"issuer"`
+		// Кроме установившего, пускать тех, у кого access_level у этого
+		// портала не ниже (70 — администратор сервиса). 0 — только установивший.
+		MinLevel int `toml:"min_level"`
+	} `toml:"sso"`
+
 	// API для сайтов: события входа и вопрос «насколько опасен адрес».
 	// У каждого сайта свой токен (заголовок Authorization: Bearer …).
 	API struct {
@@ -116,6 +124,7 @@ func Default() Config {
 	c.Store.Rollups = Duration{365 * 24 * time.Hour}
 	c.Panel.Listen = "127.0.0.1:8790"
 	c.Telegram.Every = Duration{15 * time.Minute}
+	c.SSO.MinLevel = 70
 	return c
 }
 

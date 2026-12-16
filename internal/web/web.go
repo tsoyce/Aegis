@@ -4,9 +4,11 @@ package web
 
 import (
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -14,14 +16,18 @@ import (
 	"io/fs"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tsoyce/aegis/internal/bots"
 	"github.com/tsoyce/aegis/internal/engine"
 	"github.com/tsoyce/aegis/internal/event"
 	"github.com/tsoyce/aegis/internal/score"
+	"github.com/tsoyce/aegis/internal/sso"
 	"github.com/tsoyce/aegis/internal/store"
 )
 
@@ -37,13 +43,26 @@ type Server struct {
 	E *engine.Engine
 	S *store.Store
 
+	SSO *sso.Client
+
 	t      map[string]*template.Template
 	secret []byte
+
+	mu      sync.Mutex
+	revoked map[string]time.Time // sub → сессии, выданные раньше, недействительны
 }
 
 func New(e *engine.Engine) (*Server, error) {
-	s := &Server{E: e, S: e.Store, t: map[string]*template.Template{}}
-	h := sha256.Sum256([]byte("aegis-panel|" + e.Cfg.Panel.Password))
+	s := &Server{E: e, S: e.Store, t: map[string]*template.Template{}, revoked: map[string]time.Time{},
+		SSO: sso.New(e.Cfg.SSO.Issuer, e.Cfg.DataDir)}
+	key, err := panelKey(e.Cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	// v1.1: ключ сессий — случайный и свой, а не производный от пароля:
+	// с входом через SSO пароля может не быть вовсе. Смена пароля по-прежнему
+	// гасит сессии, вошедшие паролем.
+	h := sha256.Sum256(append(key, []byte("|"+e.Cfg.Panel.Password)...))
 	s.secret = h[:]
 	funcs := template.FuncMap{
 		"ago":     ago,
@@ -92,6 +111,10 @@ func (s *Server) Panel() http.Handler {
 	m.HandleFunc("GET /login", s.loginPage)
 	m.HandleFunc("POST /login", s.login)
 	m.HandleFunc("POST /logout", s.logout)
+	m.HandleFunc("GET /sso/start", s.ssoStart)
+	m.HandleFunc("GET /sso/callback.php", s.ssoCallback)
+	m.HandleFunc("GET /sso/install.php", s.ssoInstall)
+	m.HandleFunc("POST /sso/backchannel.php", s.ssoBackchannel)
 	m.HandleFunc("GET /{$}", s.auth(s.summary))
 	m.HandleFunc("GET /feed", s.auth(s.feed))
 	m.HandleFunc("GET /feed/stream", s.auth(s.stream))
@@ -136,28 +159,76 @@ func (s *Server) sign(v string) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
-func (s *Server) session(r *http.Request) string {
+// panelKey — 32 случайных байта в data_dir, создаются при первом запуске.
+func panelKey(dir string) ([]byte, error) {
+	p := filepath.Join(dir, "panel.key")
+	if b, err := os.ReadFile(p); err == nil && len(b) >= 32 {
+		return b, nil
+	}
+	os.MkdirAll(dir, 0o700)
+	b := make([]byte, 32)
+	rand.Read(b)
+	return b, os.WriteFile(p, b, 0o600)
+}
+
+// Сессия в cookie: срок.выдана.кто.подпись; «кто» — sub из SSO или «password».
+type session struct {
+	Sub    string
+	Issued time.Time
+	Raw    string
+}
+
+func (s *Server) session(r *http.Request) session {
 	c, err := r.Cookie("aegis")
 	if err != nil {
-		return ""
+		return session{}
 	}
-	exp, sig, ok := strings.Cut(c.Value, ".")
-	if !ok || !hmac.Equal([]byte(sig), []byte(s.sign("s|"+exp))) {
-		return ""
+	parts := strings.Split(c.Value, ".")
+	if len(parts) != 4 {
+		return session{}
 	}
-	if n, _ := strconv.ParseInt(exp, 10, 64); time.Now().Unix() > n {
-		return ""
+	body := strings.Join(parts[:3], ".")
+	if !hmac.Equal([]byte(parts[3]), []byte(s.sign("s|"+body))) {
+		return session{}
 	}
-	return c.Value
+	exp, _ := strconv.ParseInt(parts[0], 10, 64)
+	iat, _ := strconv.ParseInt(parts[1], 10, 64)
+	sub, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil || time.Now().Unix() > exp {
+		return session{}
+	}
+	ss := session{Sub: string(sub), Issued: time.Unix(iat, 0), Raw: c.Value}
+	s.mu.Lock()
+	rv, ok := s.revoked[ss.Sub]
+	s.mu.Unlock()
+	if ok && !ss.Issued.After(rv) {
+		return session{} // провайдер прислал выход
+	}
+	if ss.Sub == "password" && s.E.Cfg.Panel.Password == "" {
+		return session{}
+	}
+	return ss
+}
+
+func (s *Server) startSession(w http.ResponseWriter, r *http.Request, sub string) {
+	now := time.Now()
+	body := fmt.Sprintf("%d.%d.%s", now.Add(12*time.Hour).Unix(), now.Unix(), base64.RawURLEncoding.EncodeToString([]byte(sub)))
+	// Lax, а не Strict: после входа браузер приходит редиректом от провайдера.
+	http.SetCookie(w, &http.Cookie{Name: "aegis", Value: body + "." + s.sign("s|"+body), Path: "/", HttpOnly: true,
+		SameSite: http.SameSiteLaxMode, Secure: secureReq(r), MaxAge: 12 * 3600})
+}
+
+func secureReq(r *http.Request) bool {
+	return r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
 }
 
 func (s *Server) auth(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.E.Cfg.Panel.Password == "" {
-			http.Error(w, "Панель выключена: задайте panel.password в /etc/aegis/aegis.toml", http.StatusForbidden)
+		if s.E.Cfg.Panel.Password == "" && !s.SSO.Enabled() {
+			http.Error(w, "Панель выключена: задайте panel.password или sso.issuer в /etc/aegis/aegis.toml", http.StatusForbidden)
 			return
 		}
-		if s.session(r) == "" {
+		if s.session(r).Sub == "" {
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
 			return
 		}
@@ -165,7 +236,7 @@ func (s *Server) auth(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (s *Server) csrfToken(r *http.Request) string { return s.sign("c|" + s.session(r))[:32] }
+func (s *Server) csrfToken(r *http.Request) string { return s.sign("c|" + s.session(r).Raw)[:32] }
 
 func (s *Server) csrf(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -177,26 +248,135 @@ func (s *Server) csrf(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func (s *Server) loginData(errText string) map[string]any {
+	d := map[string]any{"Title": "Вход", "Error": errText, "Password": s.E.Cfg.Panel.Password != ""}
+	if s.SSO.Enabled() {
+		if cr := s.SSO.Creds(); cr != nil {
+			d["SSO"] = cr.AppName
+			if cr.AppName == "" {
+				d["SSO"] = "SSO"
+			}
+		} else {
+			d["SSONotInstalled"] = true
+		}
+	}
+	return d
+}
+
 func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
-	s.render(w, r, "login", map[string]any{"Title": "Вход"})
+	s.render(w, r, "login", s.loginData(r.URL.Query().Get("e")))
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	pw := s.E.Cfg.Panel.Password
 	if pw == "" || subtle.ConstantTimeCompare([]byte(r.FormValue("password")), []byte(pw)) != 1 {
 		time.Sleep(time.Second) // перебор пароля панели — медленно
-		s.render(w, r, "login", map[string]any{"Title": "Вход", "Error": "Неверный пароль"})
+		s.render(w, r, "login", s.loginData("Неверный пароль"))
 		return
 	}
-	exp := strconv.FormatInt(time.Now().Add(12*time.Hour).Unix(), 10)
-	http.SetCookie(w, &http.Cookie{Name: "aegis", Value: exp + "." + s.sign("s|"+exp), Path: "/", HttpOnly: true,
-		SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https", MaxAge: 12 * 3600})
+	s.startSession(w, r, "password")
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	ss := s.session(r)
 	http.SetCookie(w, &http.Cookie{Name: "aegis", Value: "", Path: "/", MaxAge: -1})
+	if ss.Sub != "" && ss.Sub != "password" {
+		if u := s.SSO.LogoutURL(r.Context()); u != "" {
+			http.Redirect(w, r, u, http.StatusSeeOther)
+			return
+		}
+	}
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+// ---------- вход через SSO ----------
+
+// ssoStart — отправить браузер к провайдеру. state, nonce и verifier PKCE
+// живут в подписанной cookie на 10 минут.
+func (s *Server) ssoStart(w http.ResponseWriter, r *http.Request) {
+	f := sso.NewFlow()
+	u, err := s.SSO.AuthURL(r.Context(), f)
+	if err != nil {
+		http.Redirect(w, r, "/login?e="+urlq(err.Error()), http.StatusSeeOther)
+		return
+	}
+	body := f.State + "." + f.Nonce + "." + f.Verifier
+	http.SetCookie(w, &http.Cookie{Name: "aegis_flow", Value: body + "." + s.sign("f|"+body), Path: "/", HttpOnly: true,
+		SameSite: http.SameSiteLaxMode, Secure: secureReq(r), MaxAge: 600})
+	http.Redirect(w, r, u, http.StatusSeeOther)
+}
+
+func (s *Server) ssoCallback(w http.ResponseWriter, r *http.Request) {
+	fail := func(msg string) {
+		http.Redirect(w, r, "/login?e="+urlq(msg), http.StatusSeeOther)
+	}
+	c, err := r.Cookie("aegis_flow")
+	http.SetCookie(w, &http.Cookie{Name: "aegis_flow", Value: "", Path: "/", MaxAge: -1})
+	if err != nil {
+		fail("Вход устарел, начните заново")
+		return
+	}
+	p := strings.Split(c.Value, ".")
+	if len(p) != 4 || !hmac.Equal([]byte(p[3]), []byte(s.sign("f|"+strings.Join(p[:3], ".")))) {
+		fail("Вход устарел, начните заново")
+		return
+	}
+	f := sso.Flow{State: p[0], Nonce: p[1], Verifier: p[2]}
+	q := r.URL.Query()
+	if e := q.Get("error"); e != "" {
+		fail("Провайдер отказал: " + e)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(f.State)) != 1 {
+		fail("Вход устарел, начните заново")
+		return
+	}
+	cl, err := s.SSO.Exchange(r.Context(), q.Get("code"), f)
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+	if !s.SSO.Allowed(cl, s.E.Cfg.SSO.MinLevel) {
+		fail("У этой учётной записи нет доступа к панели")
+		return
+	}
+	s.startSession(w, r, cl.Sub)
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// ssoInstall — ссылка установки от провайдера: билет меняется на реквизиты.
+// Билет одноразовый и живёт минуты — он и есть авторизация этого шага.
+func (s *Server) ssoInstall(w http.ResponseWriter, r *http.Request) {
+	t := r.URL.Query().Get("ticket")
+	d := map[string]any{"Title": "Подключение входа"}
+	if t == "" {
+		d["Error"] = "В ссылке нет билета"
+	} else if cr, err := s.SSO.Install(r.Context(), t); err != nil {
+		d["Error"] = err.Error()
+	} else {
+		d["Done"] = cr
+	}
+	s.render(w, r, "install", d)
+}
+
+// ssoBackchannel — провайдер сообщает о выходе: сессии этого человека,
+// выданные раньше, гаснут.
+func (s *Server) ssoBackchannel(w http.ResponseWriter, r *http.Request) {
+	cl, err := s.SSO.Verify(r.Context(), r.FormValue("logout_token"))
+	if err != nil || cl.Events == nil || cl.Nonce != "" {
+		http.Error(w, "logout_token не принят", http.StatusBadRequest)
+		return
+	}
+	if _, ok := cl.Events["http://schemas.openid.net/event/backchannel-logout"]; !ok {
+		http.Error(w, "нет события выхода", http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	s.revoked[cl.Sub] = time.Now()
+	s.mu.Unlock()
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
 }
 
 // ---------- страницы ----------
@@ -206,8 +386,9 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, dat
 	data["Version"] = Version
 	data["Observe"] = !s.E.Cfg.Enforce()
 	data["Paused"] = s.E.Paused()
-	if s.session(r) != "" {
+	if ss := s.session(r); ss.Sub != "" {
 		data["CSRF"] = s.csrfToken(r)
+		data["Who"] = ss.Sub
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := s.t[name].Execute(w, data); err != nil {

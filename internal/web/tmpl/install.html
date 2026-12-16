@@ -1,0 +1,14 @@
+{{define "content"}}
+<div class="login card">
+  <img src="/static/mark.svg" alt="" class="login-mark">
+  {{with .Done}}
+    <h1>Вход подключён</h1>
+    <p>Панель получила реквизиты от {{.AppName}}. Владелец — {{with .Owner}}{{if .Name}}{{.Name}}{{else}}{{.Login}}{{end}}{{end}}.</p>
+    <a class="btn pri" href="/sso/start">Войти через {{.AppName}}</a>
+  {{else}}
+    <h1>Не подключилось</h1>
+    <p class="err">{{.Error}}</p>
+    <p class="mute">Выдайте новую ссылку установки в карточке портала: она одноразовая и живёт полчаса.</p>
+  {{end}}
+</div>
+{{end}}
