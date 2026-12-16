@@ -341,8 +341,8 @@ func TestKeys(t *testing.T) {
 
 // Бюджет: время на событие и память слоя на 200 тысячах событий.
 func TestBudget(t *testing.T) {
-	if testing.Short() {
-		t.Skip("бюджет — в полном прогоне")
+	if testing.Short() || raceOn {
+		t.Skip("бюджет меряем в полном прогоне без -race")
 	}
 	l := newL()
 	teach(l, t0)

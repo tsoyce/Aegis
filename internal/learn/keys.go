@@ -39,9 +39,12 @@ func PathKey(path string) string {
 		path = "/"
 	}
 	p := strings.ToLower(path)
-	p = reUUID.ReplaceAllString(p, "{h}")
-	p = reHex.ReplaceAllString(p, "{h}")
-	p = reNum.ReplaceAllString(p, "{n}")
+	// Регулярные выражения — самое дорогое на событие: без цифр они не нужны.
+	if strings.ContainsAny(p, "0123456789") {
+		p = reUUID.ReplaceAllString(p, "{h}")
+		p = reHex.ReplaceAllString(p, "{h}")
+		p = reNum.ReplaceAllString(p, "{n}")
+	}
 	for strings.Contains(p, "//") {
 		p = strings.ReplaceAll(p, "//", "/")
 	}
