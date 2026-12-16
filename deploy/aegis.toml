@@ -55,6 +55,7 @@ wp_login_post = 4      # POST в wp-login.php
 app_login_fail = 6     # сайт сообщил о неудачном входе (API)
 app_signup_bot = 30    # сайт распознал бота на регистрации
 app_blocked = 50       # сайт закрыл адрес своим правилом
+data_center = 10       # адрес из сети хостинга — добавка к первой плохой причине (нужен [geo])
 
 [ban]
 # Нарастание сроков: первый бан, второй, третий, дальше — последний.
@@ -104,3 +105,18 @@ chat_id = ""
 every = "15m"
 # Не сообщать о входах по этим ключам (деплой из CI): "SHA256:…"
 quiet_keys = []
+# Недельный отчёт по понедельникам в 09:00 по времени сервера.
+weekly = true
+
+[geo]
+# Страна и сеть адреса по открытым базам DB-IP Lite (CC BY 4.0). Базы
+# (~100 МБ) лежат в data_dir/geo; агент обновляет их раз в месяц сам.
+enabled = false
+update = true
+
+# Вебхуки: события JSON-ом на свой адрес, подпись HMAC-SHA256 в
+# заголовке X-Aegis-Signature. События: ban, ban_net, audit, ssh_login, weekly.
+# [[webhook]]
+# url = "https://example.com/aegis-hook"
+# secret = "общий-секрет"
+# events = ["ban", "ssh_login"]

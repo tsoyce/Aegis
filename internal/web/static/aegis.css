@@ -124,6 +124,9 @@ select,input{font:inherit;color:var(--ink);background:var(--card);border:1px sol
 .bots .li.sub{padding-left:12px;font-size:13px}
 .bots .actions{position:sticky;bottom:0;padding:16px 0;background:linear-gradient(transparent,var(--bg) 40%)}
 
+/* v0.3: код страны в ленте */
+.cc{font-size:12px;font-family:inherit}
+
 /* v0.3: экран «Здоровье» */
 .health .k{font-weight:600;min-width:160px}
 .health .chip{justify-self:auto}

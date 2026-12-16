@@ -97,6 +97,14 @@ func New(e *engine.Engine) (*Server, error) {
 		"dur":       func(d time.Duration) string { return engineHuman(d) },
 		"isnet":     func(s string) bool { return strings.Contains(s, "/") },
 		"pair":      func(k, v string) map[string]string { return map[string]string{"K": k, "V": v} },
+		// v0.3: код страны в ленте (пусто без баз гео).
+		"cc": func(ip string) string {
+			a, err := netip.ParseAddr(ip)
+			if err != nil || e.Geo == nil {
+				return ""
+			}
+			return e.Geo.Lookup(a).Country
+		},
 	}
 	pages, _ := fs.Glob(tmplFS, "tmpl/*.html")
 	for _, p := range pages {
@@ -736,6 +744,15 @@ func (s *Server) healthPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	add("Правила ботов", ng, "", ngBad)
+	switch {
+	case s.E.Geo == nil:
+		add("Страна и сеть", "выключено", "geo.enabled = true в конфиге; базы DB-IP Lite, CC BY 4.0", false)
+	case !s.E.Geo.Ready():
+		add("Страна и сеть", "баз ещё нет", "агент скачает их сам (geo.update) или aegis geo-update", up > time.Hour)
+	default:
+		b := s.E.Geo.Built()
+		add("Страна и сеть", "базы от "+b.Local().Format("02.01.2006"), "IP Geolocation by DB-IP; обновление раз в месяц", now.Sub(b) > 70*24*time.Hour)
+	}
 
 	audit, _ := s.S.Audit(50)
 	bad := 0

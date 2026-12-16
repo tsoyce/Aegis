@@ -20,6 +20,7 @@ import (
 	"github.com/tsoyce/aegis/internal/bots"
 	"github.com/tsoyce/aegis/internal/config"
 	"github.com/tsoyce/aegis/internal/event"
+	"github.com/tsoyce/aegis/internal/geo"
 	"github.com/tsoyce/aegis/internal/notify"
 	"github.com/tsoyce/aegis/internal/score"
 	"github.com/tsoyce/aegis/internal/store"
@@ -34,6 +35,8 @@ type Engine struct {
 	Verifier *bots.Verifier
 	Notify   *notify.Telegram
 	Hooks    *notify.Webhooks
+	Geo      *geo.DB // v0.3: nil, если гео выключено
+	geoBusy  atomic.Bool
 	Policy   ban.Policy
 	Now      func() time.Time
 
@@ -101,6 +104,13 @@ func New(cfg config.Config, st *store.Store, fw ban.Firewall) (*Engine, error) {
 	}
 	for _, k := range cfg.Telegram.QuietKeys {
 		e.quiet[k] = true
+	}
+	if cfg.Geo.Enabled {
+		e.Geo = geo.Open(e.GeoDir())
+		e.Scorer.Geo = func(ip netip.Addr) (string, bool) {
+			i := e.Geo.Lookup(ip)
+			return i.String(), i.DC
+		}
 	}
 	e.Hooks = &notify.Webhooks{}
 	for _, h := range cfg.Webhook {
@@ -587,8 +597,35 @@ func (e *Engine) flushProfiles() {
 	}
 }
 
+// GeoDir — где лежат базы гео.
+func (e *Engine) GeoDir() string { return filepath.Join(e.Cfg.DataDir, "geo") }
+
+// geoRefresh — v0.3: свежие базы раз в месяц, в фоне; подхват файлов,
+// положенных `aegis geo-update`.
+func (e *Engine) geoRefresh() {
+	if e.Geo == nil || !e.geoBusy.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer e.geoBusy.Store(false)
+		if e.Cfg.Geo.Update && geo.Stale(e.GeoDir(), time.Now()) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			if err := geo.Update(ctx, e.GeoDir(), e.Cfg.Geo.URL, time.Now()); err != nil {
+				log.Printf("гео: обновление баз: %v", err)
+				return
+			}
+			log.Printf("гео: базы обновлены")
+		}
+		if err := e.Geo.ReloadIfChanged(); err != nil {
+			log.Printf("гео: %v", err)
+		}
+	}()
+}
+
 func (e *Engine) housekeep() {
 	now := e.Now()
+	e.geoRefresh()
 	e.mu.Lock()
 	e.Scorer.Prune(now, false)
 	for ip, u := range e.banned {
@@ -630,11 +667,13 @@ type Snapshot struct {
 	Banned  time.Time
 	Net     string // забанен вместе с подсетью
 	Own     string
+	Geo     geo.Info
 }
 
 func (e *Engine) IPSnapshot(ip netip.Addr) Snapshot {
 	now := e.Now()
 	var s Snapshot
+	s.Geo = e.Geo.Lookup(ip)
 	if ok, why := e.Allow.Allowed(ip); ok {
 		s.Own = why
 	}

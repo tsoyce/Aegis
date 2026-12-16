@@ -19,4 +19,4 @@
 </div>
 {{if .Next}}<a class="btn more" href="/feed?{{.Query}}&before={{.Next}}">Раньше</a>{{end}}
 {{end}}
-{{define "row"}}<a class="row" href="/ip/{{.IP}}"><span class="t mute">{{clock .TS}}</span><span class="ip">{{.IP}}</span><span class="s">{{what .}}</span><span class="u mute">{{botname .}}</span>{{with verdict .}}<span class="chip {{.Class}}">{{.Text}}</span>{{end}}</a>{{end}}
+{{define "row"}}<a class="row" href="/ip/{{.IP}}"><span class="t mute">{{clock .TS}}</span><span class="ip">{{.IP}}{{with cc .IP}} <span class="cc mute">{{.}}</span>{{end}}</span><span class="s">{{what .}}</span><span class="u mute">{{botname .}}</span>{{with verdict .}}<span class="chip {{.Class}}">{{.Text}}</span>{{end}}</a>{{end}}

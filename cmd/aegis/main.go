@@ -28,6 +28,7 @@ import (
 	"github.com/tsoyce/aegis/internal/config"
 	"github.com/tsoyce/aegis/internal/engine"
 	"github.com/tsoyce/aegis/internal/event"
+	"github.com/tsoyce/aegis/internal/geo"
 	"github.com/tsoyce/aegis/internal/nginx"
 	"github.com/tsoyce/aegis/internal/report"
 	"github.com/tsoyce/aegis/internal/sensor"
@@ -52,6 +53,7 @@ const usage = `aegis — сторож сервера
   aegis mode observe|enforce переключить режим (запоминается)
   aegis weekly              недельный отчёт (тот, что уходит в Telegram)
   aegis check               проверить конфиг
+  aegis geo-update          скачать базы стран и сетей (DB-IP Lite)
   aegis nginx-enable        разрешить панели применять правила ботов в nginx
   aegis nginx-off           убрать правила ботов из nginx и выключить применение
   aegis nginx-apply         применить заготовку (запускает юнит aegis-nginx)
@@ -157,6 +159,16 @@ func main() {
 			log.Fatalf("правила ботов не применены: %s", r.Error)
 		}
 		fmt.Printf("Правила ботов применены: действуют на %d из %d сайтов.\n", r.Covered, r.Sites)
+	case "geo-update":
+		c := load()
+		dir := filepath.Join(c.DataDir, "geo")
+		if err := geo.Update(context.Background(), dir, c.Geo.URL, time.Now()); err != nil {
+			log.Fatalf("гео: %v", err)
+		}
+		fmt.Printf("Базы стран и сетей обновлены в %s. Агент подхватит их в течение часа.\n", dir)
+		if !c.Geo.Enabled {
+			fmt.Println("Чтобы они использовались: [geo] enabled = true в конфиге и systemctl restart aegis.")
+		}
 	case "nginx-enable":
 		nginxEnable(load())
 	case "nginx-off":

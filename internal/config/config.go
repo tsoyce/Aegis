@@ -108,6 +108,13 @@ type Config struct {
 		Weekly bool `toml:"weekly"`
 	} `toml:"telegram"`
 
+	// v0.3: страна и сеть адреса по базам DB-IP Lite (CC BY 4.0).
+	Geo struct {
+		Enabled bool   `toml:"enabled"`
+		Update  bool   `toml:"update"` // раз в месяц брать свежие базы самому
+		URL     string `toml:"url"`    // шаблон адреса: %s — country|asn, %s — ГГГГ-ММ
+	} `toml:"geo"`
+
 	// v0.3: вебхуки — события JSON-ом на свои адреса, с подписью HMAC.
 	Webhook []struct {
 		URL    string   `toml:"url"`
@@ -141,6 +148,7 @@ func Default() Config {
 	c.Panel.Listen = "127.0.0.1:8790"
 	c.Telegram.Every = Duration{15 * time.Minute}
 	c.Telegram.Weekly = true
+	c.Geo.Update = true
 	c.SSO.MinLevel = 70
 	return c
 }

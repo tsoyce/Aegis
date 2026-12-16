@@ -168,3 +168,39 @@ func TestAppEvents(t *testing.T) {
 		t.Fatal("вход в свой аккаунт обнулил перебор")
 	}
 }
+
+// v0.3: сеть хостинга — добавка один раз к первой плохой причине; обычные
+// заходы и подтверждённые поисковики её не получают.
+func TestDataCenter(t *testing.T) {
+	s := New()
+	dcIP := netip.MustParseAddr("203.0.113.5")
+	s.Geo = func(ip netip.Addr) (string, bool) { return "DE · AS24940 Hetzner", ip == dcIP }
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	hit := func(ip netip.Addr, ev event.Event) *State {
+		ev.IP, ev.Time = ip, t0
+		return s.Observe(ev)
+	}
+	st := hit(dcIP, event.Event{Source: event.SourceWeb, Kind: event.WebHit, Path: "/", Status: 200})
+	if s.Score(st, t0) != 0 {
+		t.Fatal("обычный заход из облака получил очки")
+	}
+	for i := 0; i < 3; i++ {
+		st = hit(dcIP, event.Event{Source: event.SourceSSH, Kind: event.SSHFail, User: "root"})
+	}
+	if got := s.Score(st, t0); got != 3*16+10 {
+		t.Fatalf("SSH из облака: %.1f", got)
+	}
+	home := hit(netip.MustParseAddr("203.0.113.200"), event.Event{Source: event.SourceSSH, Kind: event.SSHFail, User: "root"})
+	if s.Score(home, t0) != 16 {
+		t.Fatal("домашний адрес получил добавку")
+	}
+	g := netip.MustParseAddr("203.0.113.6")
+	s.Geo = func(netip.Addr) (string, bool) { return "US · AS15169 Google", true }
+	s.GenuineBot(g, t0)
+	gs := hit(g, event.Event{Source: event.SourceWeb, Kind: event.WebHit, Path: "/.env", Status: 404})
+	for _, r := range s.Reasons(gs, t0) {
+		if r.Key == "dc" {
+			t.Fatal("подтверждённый поисковик получил «сеть хостинга»")
+		}
+	}
+}
