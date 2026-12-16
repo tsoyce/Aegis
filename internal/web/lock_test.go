@@ -58,6 +58,13 @@ func TestPanelLock(t *testing.T) {
 	if w := do("POST", "/sso/backchannel.php", street, url.Values{}); strings.Contains(w.Body.String(), "замком") {
 		t.Fatal("обратный канал SSO закрыт замком")
 	}
+	// Манифест портала и логотип нужны SSO-провайдеру — мимо замка.
+	if w := do("GET", "/.well-known/sso-portal.json", street, nil); w.Code != 200 || !strings.Contains(w.Body.String(), `"sso_portal":1`) {
+		t.Fatalf("манифест портала: %d %s", w.Code, w.Body.String())
+	}
+	if w := do("GET", "/static/logo.png", street, nil); w.Code != 200 || w.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("логотип: %d %s", w.Code, w.Header().Get("Content-Type"))
+	}
 	if w := do("GET", "/login", home, nil); w.Code != 200 || !strings.Contains(w.Body.String(), `name="password"`) {
 		t.Fatalf("дома нет входа паролем: %d", w.Code)
 	}

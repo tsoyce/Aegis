@@ -159,7 +159,8 @@ func maxTime(a, b time.Time) time.Time {
 func (s *Server) gate(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if strings.HasPrefix(p, "/v1/") || strings.HasPrefix(p, "/static/") || p == "/sso/backchannel.php" {
+		if strings.HasPrefix(p, "/v1/") || strings.HasPrefix(p, "/static/") || p == "/sso/backchannel.php" ||
+			p == "/.well-known/sso-portal.json" {
 			h.ServeHTTP(w, r)
 			return
 		}

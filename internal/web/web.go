@@ -129,6 +129,13 @@ func (s *Server) Panel() http.Handler {
 	m := http.NewServeMux()
 	st, _ := fs.Sub(staticFS, "static")
 	m.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(st))))
+	// v0.4.1: манифест портала для SSO — по нему провайдер берёт логотип
+	// и цвет портала. Секретов в нём нет, поэтому он открыт и мимо замка.
+	m.HandleFunc("GET /.well-known/sso-portal.json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		writeJSON(w, 200, map[string]any{"sso_portal": 1, "name": "Aegis",
+			"branding": map[string]string{"accent": "#FF3E6C", "logo": "/static/logo.png", "tagline": "Сторож сервера"}})
+	})
 	m.HandleFunc("GET /login", s.loginPage)
 	m.HandleFunc("POST /login", s.login)
 	m.HandleFunc("POST /logout", s.logout)
