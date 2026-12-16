@@ -19,10 +19,13 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/tsoyce/aegis/internal/bots"
@@ -30,6 +33,7 @@ import (
 	"github.com/tsoyce/aegis/internal/event"
 	"github.com/tsoyce/aegis/internal/nginx"
 	"github.com/tsoyce/aegis/internal/score"
+	sensorpkg "github.com/tsoyce/aegis/internal/sensor"
 	"github.com/tsoyce/aegis/internal/sso"
 	"github.com/tsoyce/aegis/internal/store"
 )
@@ -131,6 +135,7 @@ func (s *Server) Panel() http.Handler {
 	m.HandleFunc("GET /ssh", s.auth(s.ssh))
 	m.HandleFunc("GET /bots", s.auth(s.botsPage))
 	m.HandleFunc("POST /bots", s.auth(s.csrf(s.botsSave)))
+	m.HandleFunc("GET /health", s.auth(s.healthPage))
 	m.HandleFunc("GET /mode", s.auth(s.modePage))
 	m.HandleFunc("POST /mode", s.auth(s.csrf(s.modeSet)))
 	// API сайтов
@@ -149,6 +154,9 @@ func (s *Server) Control() http.Handler {
 	m.HandleFunc("POST /api/allow", s.apiAllow)
 	m.HandleFunc("POST /api/resume", s.apiResume)
 	m.HandleFunc("POST /api/mode", s.apiMode)
+	m.HandleFunc("GET /api/weekly", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]string{"text": s.E.Weekly(time.Now())})
+	})
 	m.HandleFunc("GET /v1/ip/{ip}", s.apiIP)
 	m.HandleFunc("POST /v1/check", s.apiCheck)
 	return m
@@ -617,6 +625,144 @@ func (s *Server) ssh(w http.ResponseWriter, r *http.Request) {
 	fails, ips := s.S.Count("ssh", "ssh_fail", day)
 	s.render(w, r, "ssh", map[string]any{"Title": "SSH", "Top": top, "Users": users, "Accepted": acc,
 		"Fails": fails, "IPs": ips, "Hourly": s.S.Hourly("ssh", "ssh_fail", time.Now(), 24)})
+}
+
+// v0.3: экран «Здоровье» — сам сторож: датчики, очередь, память, диск,
+// связи; ниже журнал действий людей.
+
+type hrow struct {
+	K, V, D string
+	Bad     bool
+}
+
+func (s *Server) healthPage(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	cfg := s.E.Cfg
+	var rows []hrow
+	add := func(k, v, d string, bad bool) { rows = append(rows, hrow{k, v, d, bad}) }
+
+	up := now.Sub(s.E.Started)
+	add("Агент", "работает "+ago(s.E.Started), "версия "+Version, false)
+	var ru syscall.Rusage
+	syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
+	cpu := time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
+	pct := 0.0
+	if up > 0 {
+		pct = float64(cpu) / float64(up) * 100
+	}
+	rss := procRSS()
+	add("Ресурсы", fmt.Sprintf("%d МБ памяти, %.1f%% ядра", rss>>20, pct),
+		fmt.Sprintf("в среднем с запуска; потолок systemd 200 МБ и 25%%; горутин %d", runtime.NumGoroutine()), rss > 150<<20 || pct > 20)
+	qn, qc := s.E.Queue()
+	add("Очередь событий", fmt.Sprintf("%d из %d", qn, qc), fmt.Sprintf("разобрано с запуска: %s", num(int(s.E.Events.Load()))), qn*2 > qc)
+
+	sensor := func(name string, src event.Source, quiet time.Duration, d string) {
+		i := s.E.Sensor(src)
+		v, bad := "событий ещё не было", up > quiet
+		if !i.Last.IsZero() {
+			v, bad = "последнее "+ago(i.Last), now.Sub(i.Last) > quiet
+		}
+		if i.Restarts > 0 {
+			d += fmt.Sprintf("; перезапусков %d, последняя ошибка %s: %s", i.Restarts, ago(i.ErrAt), i.Err)
+		}
+		add(name, v, d, bad)
+	}
+	sensor("Датчик SSH", event.SourceSSH, 6*time.Hour, "источник: "+cfg.SSH.Source+"; на открытом сервере попытки идут постоянно, тишина дольше 6 ч — повод проверить")
+	files := 0
+	if re, err := regexp.Compile(cfg.Web.SiteFrom); err == nil {
+		files = len((&sensorpkg.Web{Globs: cfg.Web.Logs, Exclude: cfg.Web.Exclude, SiteFrom: re}).Files())
+	}
+	sensor("Датчик сайтов", event.SourceWeb, 15*time.Minute, fmt.Sprintf("читает логов: %d", files))
+	if len(cfg.API.Sites) > 0 {
+		i := s.E.Sensor(event.SourceApp)
+		v := "сайты ещё ничего не присылали"
+		if !i.Last.IsZero() {
+			v = "последнее " + ago(i.Last)
+		}
+		var names []string
+		for _, a := range cfg.API.Sites {
+			names = append(names, a.Name)
+		}
+		add("Сообщения сайтов", v, "по API: "+strings.Join(names, ", "), false)
+	}
+
+	var db int64
+	for _, f := range []string{"aegis.db", "aegis.db-wal"} {
+		if st, err := os.Stat(filepath.Join(cfg.DataDir, f)); err == nil {
+			db += st.Size()
+		}
+	}
+	var fs syscall.Statfs_t
+	free, total := uint64(0), uint64(0)
+	if syscall.Statfs(cfg.DataDir, &fs) == nil {
+		free, total = fs.Bavail*uint64(fs.Bsize), fs.Blocks*uint64(fs.Bsize)
+	}
+	diskBad := total > 0 && free*10 < total
+	add("База", fmt.Sprintf("%d МБ", db>>20), fmt.Sprintf("на диске свободно %d ГБ из %d; события хранятся %s", free>>30, total>>30, engineHuman(cfg.Store.Events.Duration)), diskBad)
+
+	mode := "наблюдение: в фаервол ничего не ставится"
+	if s.E.Enforcing() {
+		mode = "баны включены"
+	} else if s.E.Paused() {
+		mode = "пауза после panic"
+	}
+	add("Фаервол", mode, fmt.Sprintf("действующих банов: %d; белый список: %d сетей", s.E.ActiveBans(), len(s.E.Allow.Prefixes())), s.E.Paused())
+
+	sso := "не настроен"
+	if s.SSO.Enabled() {
+		sso = "ждёт ссылку установки"
+		if s.SSO.Creds() != nil {
+			sso = "вход через " + cfg.SSO.Issuer
+		}
+	}
+	add("Вход в панель", sso, "", false)
+	tg := "выключен"
+	if s.E.Notify.Enabled() {
+		tg = "включён"
+		if cfg.Telegram.Weekly {
+			tg += ", недельный отчёт по понедельникам в 09:00"
+		}
+	}
+	add("Telegram", tg, fmt.Sprintf("вебхуков: %d", len(cfg.Webhook)), false)
+	ng, ngBad := "применение выключено (aegis nginx-enable)", false
+	if _, err := os.Stat(NginxUnit); err == nil {
+		ng = "включено, ещё не применялось"
+		if res, ok := nginx.ReadResult(nginx.DefaultPaths(cfg.DataDir)); ok {
+			if res.OK {
+				ng = fmt.Sprintf("применено %s, действует на %d из %d сайтов", ago(res.At), res.Covered, res.Sites)
+			} else {
+				ng, ngBad = "ошибка "+ago(res.At)+": "+res.Error, true
+			}
+		}
+	}
+	add("Правила ботов", ng, "", ngBad)
+
+	audit, _ := s.S.Audit(50)
+	bad := 0
+	for _, r := range rows {
+		if r.Bad {
+			bad++
+		}
+	}
+	s.render(w, r, "health", map[string]any{"Title": "Здоровье", "Rows": rows, "Bad": bad, "Audit": audit})
+}
+
+// procRSS — резидентная память процесса из /proc (0, если нет /proc).
+func procRSS() int64 {
+	b, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(l, "VmRSS:") {
+			f := strings.Fields(l)
+			if len(f) >= 2 {
+				v, _ := strconv.ParseInt(f[1], 10, 64)
+				return v << 10
+			}
+		}
+	}
+	return 0
 }
 
 // v0.3: экран «Боты» — ИИ-краулеры по сайтам и правила для nginx.

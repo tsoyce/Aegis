@@ -27,6 +27,7 @@ import (
 	"github.com/tsoyce/aegis/internal/ban"
 	"github.com/tsoyce/aegis/internal/config"
 	"github.com/tsoyce/aegis/internal/engine"
+	"github.com/tsoyce/aegis/internal/event"
 	"github.com/tsoyce/aegis/internal/nginx"
 	"github.com/tsoyce/aegis/internal/report"
 	"github.com/tsoyce/aegis/internal/sensor"
@@ -49,6 +50,7 @@ const usage = `aegis — сторож сервера
   aegis panic               снять ВСЕ правила Aegis за секунду и поставить паузу
   aegis resume              снять паузу
   aegis mode observe|enforce переключить режим (запоминается)
+  aegis weekly              недельный отчёт (тот, что уходит в Telegram)
   aegis check               проверить конфиг
   aegis nginx-enable        разрешить панели применять правила ботов в nginx
   aegis nginx-off           убрать правила ботов из nginx и выключить применение
@@ -124,6 +126,8 @@ func main() {
 		fmt.Printf("Правила Aegis сняты за %s. Агент на паузе: баны только записываются.\nВернуть: aegis resume\n", time.Since(start).Round(time.Millisecond))
 	case "resume":
 		call("POST", "/api/resume", nil)
+	case "weekly":
+		weekly()
 	case "mode":
 		if len(pos) == 0 {
 			call("GET", "/api/status", nil)
@@ -203,6 +207,7 @@ func run(cfg config.Config) {
 				err = sensor.SSHFile(ctx, cfg.SSH.Source, false, e.In)
 			}
 			if ctx.Err() == nil {
+				e.SensorFailed(event.SourceSSH, err)
 				log.Printf("датчик SSH остановился (%v), перезапуск через 5 с", err)
 				time.Sleep(5 * time.Second)
 			}
@@ -252,6 +257,25 @@ func run(cfg config.Config) {
 
 // call — запрос к агенту через unix-сокет.
 func call(method, path string, body any) {
+	v, code := fetch(method, path, body)
+	out, _ := json.MarshalIndent(v, "", "  ")
+	fmt.Println(string(out))
+	if code >= 300 {
+		os.Exit(1)
+	}
+}
+
+// weekly печатает недельный отчёт текстом, как он уходит в Telegram.
+func weekly() {
+	v, code := fetch("GET", "/api/weekly", nil)
+	m, _ := v.(map[string]any)
+	if code >= 300 || m == nil {
+		log.Fatalf("агент: %v", v)
+	}
+	fmt.Println(m["text"])
+}
+
+func fetch(method, path string, body any) (any, int) {
 	c := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
@@ -269,11 +293,7 @@ func call(method, path string, body any) {
 	defer resp.Body.Close()
 	var v any
 	json.NewDecoder(resp.Body).Decode(&v)
-	out, _ := json.MarshalIndent(v, "", "  ")
-	fmt.Println(string(out))
-	if resp.StatusCode >= 300 {
-		os.Exit(1)
-	}
+	return v, resp.StatusCode
 }
 
 const (

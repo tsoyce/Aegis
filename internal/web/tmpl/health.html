@@ -1,0 +1,17 @@
+{{define "content"}}
+<h1>Здоровье</h1>
+<p class="banner {{if .Bad}}warn{{else}}ok{{end}}">{{if .Bad}}Требует внимания: {{.Bad}}{{else}}Всё в порядке{{end}}</p>
+<div class="card list health">
+{{range .Rows}}<div class="li">
+  <span class="k">{{.K}}</span>
+  <span class="chip {{if .Bad}}c-ban{{else}}c-ok{{end}}">{{if .Bad}}проверить{{else}}норма{{end}}</span>
+  <span class="v grow">{{.V}}</span>
+  {{with .D}}<span class="mute d">{{.}}</span>{{end}}
+</div>{{end}}
+</div>
+<h2>Журнал действий</h2>
+<div class="card list">
+{{range .Audit}}<div class="li"><span>{{date .At}}</span><span class="mute">{{.Who}}</span><span><b>{{.Action}}</b> {{.Target}}</span><span class="mute grow">{{.Note}}</span></div>
+{{else}}<p class="mute">Пока никто ничего не делал.</p>{{end}}
+</div>
+{{end}}

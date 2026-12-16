@@ -56,6 +56,7 @@ type Engine struct {
 	enforce atomic.Bool // боевой режим; меняется из панели и CLI на ходу
 
 	Events  atomic.Int64 // всего событий с запуска
+	sens    sensors
 	Started time.Time
 }
 
@@ -235,6 +236,7 @@ func (e *Engine) Run(ctx context.Context) {
 	}
 	go e.Notify.Run(ctx)
 	e.Hooks.Start(ctx)
+	go e.weeklyLoop(ctx)
 	flush := time.NewTicker(time.Second)
 	profiles := time.NewTicker(30 * time.Second)
 	hourly := time.NewTicker(time.Hour)
@@ -268,6 +270,8 @@ func (e *Engine) Run(ctx context.Context) {
 // Handle обрабатывает одно событие (вызывается из Run и из тестов).
 func (e *Engine) Handle(ev event.Event) {
 	e.Events.Add(1)
+	// Время поступления, а не время из лога: датчик жив, если что-то несёт.
+	e.sens.of(ev.Source).last.Store(time.Now().UnixMilli())
 	if !ev.IP.IsValid() {
 		return
 	}

@@ -104,6 +104,8 @@ type Config struct {
 		QuietKeys []string `toml:"quiet_keys"`
 		// Сводка банов не чаще раза в N минут; входы root — сразу.
 		Every Duration `toml:"every"`
+		// v0.3: недельный отчёт по понедельникам в 09:00 (время сервера).
+		Weekly bool `toml:"weekly"`
 	} `toml:"telegram"`
 
 	// v0.3: вебхуки — события JSON-ом на свои адреса, с подписью HMAC.
@@ -138,6 +140,7 @@ func Default() Config {
 	c.Store.Rollups = Duration{365 * 24 * time.Hour}
 	c.Panel.Listen = "127.0.0.1:8790"
 	c.Telegram.Every = Duration{15 * time.Minute}
+	c.Telegram.Weekly = true
 	c.SSO.MinLevel = 70
 	return c
 }

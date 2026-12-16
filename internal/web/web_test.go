@@ -62,7 +62,7 @@ func TestPanelNeedsLogin(t *testing.T) {
 	if len(c) == 0 {
 		t.Fatal("нет сессии после входа")
 	}
-	for _, p := range []string{"/", "/feed", "/bans", "/ssh", "/ip/192.0.2.1"} {
+	for _, p := range []string{"/", "/feed", "/bans", "/ssh", "/ip/192.0.2.1", "/bots", "/health", "/mode"} {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest("GET", p, nil)
 		r.AddCookie(c[0])
@@ -246,4 +246,36 @@ func TestBotsRules(t *testing.T) {
 	if a, _ := e.Store.Audit(10); len(a) != 2 || a[0].Action != "bots" || a[0].Who != "password" {
 		t.Fatalf("журнал действий: %+v", a)
 	}
+}
+
+// v0.3: «Здоровье» показывает ослепший датчик и действия людей.
+func TestHealth(t *testing.T) {
+	s, e := setup(t)
+	e.Started = time.Now().Add(-time.Hour)
+	e.Handle(event.Event{Time: time.Now(), Source: event.SourceSSH, Kind: event.SSHFail, IP: netip.MustParseAddr("203.0.113.9"), User: "root"})
+	e.SensorFailed(event.SourceWeb, os.ErrPermission)
+	e.Audit("tester", "ban", "203.0.113.9", "проверка")
+	h := s.Panel()
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "/login", strings.NewReader("password=secret"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.ServeHTTP(w, r)
+	w = httptest.NewRecorder()
+	r = httptest.NewRequest("GET", "/health", nil)
+	r.AddCookie(w0(t, h))
+	h.ServeHTTP(w, r)
+	body := w.Body.String()
+	for _, want := range []string{"Требует внимания", "permission denied", "tester", "203.0.113.9", "последнее"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("нет %q на экране", want)
+		}
+	}
+}
+
+func w0(t *testing.T, h http.Handler) *http.Cookie {
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "/login", strings.NewReader("password=secret"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.ServeHTTP(w, r)
+	return w.Result().Cookies()[0]
 }

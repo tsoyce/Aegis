@@ -256,3 +256,36 @@ func TestCrowdNeverCoversOwner(t *testing.T) {
 }
 
 func itoa(i int) string { return strconv.Itoa(i) }
+
+func TestWeekly(t *testing.T) {
+	e, _, _ := newEngine(t, "observe")
+	now := time.Now()
+	brute(e, "203.0.113.40", 10, now.Add(-time.Hour))
+	e.Handle(event.Event{Time: now.Add(-time.Hour), Source: event.SourceWeb, Kind: event.WebHit, IP: netip.MustParseAddr("203.0.113.7"), Path: "/", Status: 200, UA: "meta-externalagent/1.1", Site: "example.com"})
+	e.flush()
+	txt := e.Weekly(now)
+	for _, want := range []string{"наблюдение", "SSH: 10 неудачных входов с 1 адресов", "203.0.113.40 (10)", "Было бы банов: 1", "meta-externalagent 1"} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("нет %q в отчёте:\n%s", want, txt)
+		}
+	}
+	if got := n(1234567); got != "1 234 567" {
+		t.Errorf("n: %q", got)
+	}
+}
+
+func TestNextWeekly(t *testing.T) {
+	// Среда → ближайший понедельник; понедельник 10:00 → следующий.
+	wed := time.Date(2026, 12, 16, 12, 0, 0, 0, time.Local)
+	if got := nextWeekly(wed); got.Weekday() != time.Monday || got.Day() != 21 || got.Hour() != 9 {
+		t.Fatalf("среда: %v", got)
+	}
+	mon := time.Date(2026, 12, 21, 10, 0, 0, 0, time.Local)
+	if got := nextWeekly(mon); got.Day() != 28 {
+		t.Fatalf("понедельник после 9: %v", got)
+	}
+	early := time.Date(2026, 12, 21, 8, 0, 0, 0, time.Local)
+	if got := nextWeekly(early); got.Day() != 21 {
+		t.Fatalf("понедельник до 9: %v", got)
+	}
+}

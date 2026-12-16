@@ -298,6 +298,32 @@ func (s *Store) Bans(now time.Time, active bool, limit int) ([]Ban, error) {
 	return out, rows.Err()
 }
 
+// BanStats — v0.3: баны за период для недельного отчёта.
+type BanStats struct{ All, Applied, Nets, Manual int }
+
+func (s *Store) BanStats(since time.Time) BanStats {
+	var b BanStats
+	s.DB.QueryRow(`SELECT count(*), COALESCE(SUM(applied),0), COALESCE(SUM(instr(ip,'/')>0),0), COALESCE(SUM(by<>'auto'),0)
+		FROM bans WHERE at>=?`, ms(since)).Scan(&b.All, &b.Applied, &b.Nets, &b.Manual)
+	return b
+}
+
+// NewLogins — пары «пользователь, адрес», впервые вошедшие после since.
+func (s *Store) NewLogins(since time.Time) ([][2]string, error) {
+	rows, err := s.DB.Query(`SELECT user, ip FROM known_logins WHERE first>=? ORDER BY first`, ms(since))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out [][2]string
+	for rows.Next() {
+		var u, ip string
+		rows.Scan(&u, &ip)
+		out = append(out, [2]string{u, ip})
+	}
+	return out, rows.Err()
+}
+
 // IPBans — история банов адреса.
 func (s *Store) IPBans(ip string) ([]Ban, error) {
 	rows, err := s.DB.Query(`SELECT id,ip,at,until,score,reason,applied,by,COALESCE(lifted,0) FROM bans WHERE ip=? ORDER BY at DESC LIMIT 50`, ip)
