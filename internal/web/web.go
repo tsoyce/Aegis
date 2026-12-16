@@ -3,6 +3,7 @@
 package web
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -14,6 +15,7 @@ import (
 	"fmt"
 	"html/template"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -418,10 +420,16 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, dat
 		data["CSRF"] = s.csrfToken(r)
 		data["Who"] = ss.Sub
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := s.t[name].Execute(w, data); err != nil {
-		http.Error(w, err.Error(), 500)
+	// v0.3: сначала в буфер — ошибка шаблона не смешивается с половиной
+	// страницы, а обрыв соединения клиентом не даёт второй WriteHeader.
+	var buf bytes.Buffer
+	if err := s.t[name].Execute(&buf, data); err != nil {
+		log.Printf("шаблон %s: %v", name, err)
+		http.Error(w, "ошибка страницы: "+err.Error(), 500)
+		return
 	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Write(buf.Bytes())
 }
 
 type tile struct {
