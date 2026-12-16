@@ -103,6 +103,7 @@ min_level = 70   # кроме установившего — у кого access_
 
 Настройки — один файл `/etc/aegis/aegis.toml` с комментариями
 ([пример](deploy/aegis.toml)). Как откатить любой шаг — [docs/ROLLBACK.md](docs/ROLLBACK.md).
+Как Aegis будет учиться на прошлом опыте (проект v0.5–v0.7) — [docs/LEARNING.md](docs/LEARNING.md).
 
 ## Версии
 
