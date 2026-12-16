@@ -76,6 +76,7 @@ func New(e *engine.Engine) (*Server, error) {
 	funcs := template.FuncMap{
 		"ago":     ago,
 		"clock":   func(t time.Time) string { return t.Local().Format("15:04:05") },
+		"hm":      func(t time.Time) string { return t.Local().Format("15:04") },
 		"date":    func(t time.Time) string { return t.Local().Format("02.01 15:04") },
 		"num":     num,
 		"verdict": verdict,
@@ -146,13 +147,15 @@ func (s *Server) Panel() http.Handler {
 	m.HandleFunc("GET /bots", s.auth(s.botsPage))
 	m.HandleFunc("POST /bots", s.auth(s.csrf(s.botsSave)))
 	m.HandleFunc("GET /health", s.auth(s.healthPage))
+	m.HandleFunc("GET /access", s.auth(s.accessPage))
+	m.HandleFunc("POST /access", s.auth(s.csrf(s.accessSet)))
 	m.HandleFunc("GET /mode", s.auth(s.modePage))
 	m.HandleFunc("POST /mode", s.auth(s.csrf(s.modeSet)))
 	// API сайтов
 	m.HandleFunc("POST /v1/events", s.site(s.apiEvents))
 	m.HandleFunc("POST /v1/check", s.site(s.apiCheck))
 	m.HandleFunc("GET /v1/ip/{ip}", s.site(s.apiIP))
-	return secure(m)
+	return secure(s.gate(m))
 }
 
 // Control — обработчик для unix-сокета (только root): управление из CLI.
@@ -164,6 +167,8 @@ func (s *Server) Control() http.Handler {
 	m.HandleFunc("POST /api/allow", s.apiAllow)
 	m.HandleFunc("POST /api/resume", s.apiResume)
 	m.HandleFunc("POST /api/mode", s.apiMode)
+	m.HandleFunc("GET /api/panel", s.apiPanel)
+	m.HandleFunc("POST /api/panel", s.apiPanel)
 	m.HandleFunc("GET /api/weekly", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]string{"text": s.E.Weekly(time.Now())})
 	})
@@ -258,8 +263,14 @@ func (s *Server) auth(h http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "Панель выключена: задайте panel.password или sso.issuer в /etc/aegis/aegis.toml", http.StatusForbidden)
 			return
 		}
-		if s.session(r).Sub == "" {
+		ss := s.session(r)
+		if ss.Sub == "" {
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		}
+		// v0.4: сессия по паролю действует только с доверенного места.
+		if ss.Sub == "password" && !s.trusted(r).OK {
+			http.Redirect(w, r, "/login?e="+urlq("С этого адреса вход только через SSO"), http.StatusSeeOther)
 			return
 		}
 		h(w, r)
@@ -294,7 +305,12 @@ func (s *Server) loginData(errText string) map[string]any {
 }
 
 func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
-	s.render(w, r, "login", s.loginData(r.URL.Query().Get("e")))
+	d := s.loginData(r.URL.Query().Get("e"))
+	if !s.trusted(r).OK {
+		d["Password"] = false // замок открыт, а место чужое: только SSO
+		d["Outside"] = true
+	}
+	s.render(w, r, "login", d)
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
@@ -372,6 +388,7 @@ func (s *Server) ssoCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.startSession(w, r, cl.Sub)
+	s.loginNotice(r, cl.Sub)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -419,6 +436,9 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, dat
 	if ss := s.session(r); ss.Sub != "" {
 		data["CSRF"] = s.csrfToken(r)
 		data["Who"] = ss.Sub
+		// v0.4: полоса замка в шапке.
+		data["OpenUntil"] = s.OpenUntil()
+		data["Here"] = s.trusted(r)
 	}
 	// v0.3: сначала в буфер — ошибка шаблона не смешивается с половиной
 	// страницы, а обрыв соединения клиентом не даёт второй WriteHeader.

@@ -135,3 +135,14 @@ select,input{font:inherit;color:var(--ink);background:var(--card);border:1px sol
 .bots .list .li{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:4px 12px}
 .bots .list .li .grow{overflow-wrap:anywhere}
 @media(max-width:640px){.bots .actions{bottom:64px}}
+
+/* v0.4: замок панели */
+body.bare{display:grid;place-items:center;grid-template-columns:minmax(0,1fr)}
+.lockbar{display:flex;flex-wrap:wrap;align-items:center;gap:4px 16px;margin:0 0 16px;font-size:14px}
+.lockchip{display:inline-flex;align-items:center;gap:8px;padding:4px 12px;border-radius:99px;text-decoration:none;font-weight:600;color:var(--ink);border:1px solid var(--line);background:var(--card)}
+.lockchip svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round}
+.lockbar.open .lockchip{border-color:color-mix(in srgb,var(--acc) 50%,var(--line));color:var(--acc)}
+.lockbar .here{font-size:13px}
+.remember{gap:8px}
+.remember input{flex:1 1 200px}
+.small{font-size:14px}

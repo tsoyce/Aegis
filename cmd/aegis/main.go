@@ -51,6 +51,7 @@ const usage = `aegis — сторож сервера
   aegis panic               снять ВСЕ правила Aegis за секунду и поставить паузу
   aegis resume              снять паузу
   aegis mode observe|enforce переключить режим (запоминается)
+  aegis panel [open 1h|lock] замок панели: состояние, открыть на время (до суток), закрыть
   aegis weekly              недельный отчёт (тот, что уходит в Telegram)
   aegis check               проверить конфиг
   aegis geo-update          скачать базы стран и сетей (DB-IP Lite)
@@ -130,6 +131,22 @@ func main() {
 		call("POST", "/api/resume", nil)
 	case "weekly":
 		weekly()
+	case "panel":
+		// v0.4: замок панели с сервера — на случай, если доверенных мест под рукой нет.
+		switch {
+		case len(pos) == 0:
+			call("GET", "/api/panel", nil)
+		case pos[0] == "lock":
+			call("POST", "/api/panel", map[string]string{"for": ""})
+		case pos[0] == "open":
+			d := "1h"
+			if len(pos) > 1 {
+				d = pos[1]
+			}
+			call("POST", "/api/panel", map[string]string{"for": d})
+		default:
+			log.Fatal("aegis panel [open 1h|lock]")
+		}
 	case "mode":
 		if len(pos) == 0 {
 			call("GET", "/api/status", nil)

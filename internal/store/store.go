@@ -95,6 +95,19 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 CREATE INDEX IF NOT EXISTS audit_at ON audit(at);
 
+-- v0.4: замок панели — доверенные сети и устройства (устройство — хеш
+-- случайного ключа из cookie, сам ключ в базе не хранится).
+CREATE TABLE IF NOT EXISTS panel_trust (
+	id INTEGER PRIMARY KEY,
+	kind TEXT NOT NULL,
+	value TEXT NOT NULL UNIQUE,
+	note TEXT NOT NULL,
+	who TEXT NOT NULL,
+	at INTEGER NOT NULL,
+	last_used INTEGER NOT NULL DEFAULT 0,
+	last_ip TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS known_logins (
 	user TEXT NOT NULL,
 	ip TEXT NOT NULL,
@@ -537,6 +550,50 @@ func (s *Store) Audit(limit int) ([]AuditRow, error) {
 		}
 		a.At = fromMS(at)
 		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// Trust — доверенная сеть (kind net, value — префикс) или устройство
+// (kind device, value — sha256 ключа устройства). v0.4.
+type Trust struct {
+	ID           int64
+	Kind, Value  string
+	Note, Who    string
+	At, LastUsed time.Time
+	LastIP       string
+}
+
+func (s *Store) AddTrust(t Trust) error {
+	_, err := s.DB.Exec(`INSERT INTO panel_trust(kind,value,note,who,at) VALUES(?,?,?,?,?)
+		ON CONFLICT(value) DO UPDATE SET note=excluded.note`, t.Kind, t.Value, clip(t.Note, 120), clip(t.Who, 120), ms(t.At))
+	return err
+}
+
+func (s *Store) DelTrust(id int64) error {
+	_, err := s.DB.Exec(`DELETE FROM panel_trust WHERE id=?`, id)
+	return err
+}
+
+func (s *Store) TouchTrust(id int64, ip string, at time.Time) {
+	s.DB.Exec(`UPDATE panel_trust SET last_used=?, last_ip=? WHERE id=?`, ms(at), ip, id)
+}
+
+func (s *Store) Trusts() ([]Trust, error) {
+	rows, err := s.DB.Query(`SELECT id,kind,value,note,who,at,last_used,last_ip FROM panel_trust ORDER BY kind,at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Trust
+	for rows.Next() {
+		var t Trust
+		var at, lu int64
+		if err := rows.Scan(&t.ID, &t.Kind, &t.Value, &t.Note, &t.Who, &at, &lu, &t.LastIP); err != nil {
+			return nil, err
+		}
+		t.At, t.LastUsed = fromMS(at), fromMS(lu)
+		out = append(out, t)
 	}
 	return out, rows.Err()
 }

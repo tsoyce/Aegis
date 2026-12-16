@@ -22,7 +22,8 @@ func setup(t *testing.T) (*Server, *engine.Engine) {
 	cfg := config.Default()
 	cfg.DataDir = t.TempDir()
 	cfg.Panel.Password = "secret"
-	cfg.Allow.CIDRs = []string{"198.51.100.7"}
+	// 192.0.2.1 — адрес httptest по умолчанию: тесты ходят «из дома».
+	cfg.Allow.CIDRs = []string{"198.51.100.7", "192.0.2.1/32"}
 	cfg.API.Sites = append(cfg.API.Sites, struct {
 		Name  string `toml:"name"`
 		Token string `toml:"token"`
@@ -161,7 +162,7 @@ func TestModeSwitchNeedsOwnAddress(t *testing.T) {
 	if e.Mode() != "enforce" {
 		t.Fatal("свой адрес с подтверждением не включил баны")
 	}
-	post("127.0.0.1:5000", "192.0.2.77", "do=observe")
+	post("127.0.0.1:5000", "198.51.100.7", "do=observe") // v0.4: с чужого адреса панель за замком
 	if e.Mode() != "observe" {
 		t.Fatal("выключение не сработало")
 	}

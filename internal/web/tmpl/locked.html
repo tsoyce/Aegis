@@ -1,0 +1,11 @@
+{{define "content"}}
+<div class="login card">
+  <img src="/static/mark.svg" alt="" class="login-mark">
+  <h1>Закрыто замком</h1>
+  <p>Панель открывается только с доверенного места. Твой адрес <code>{{.IP}}</code> к ним не относится.</p>
+  <ul class="mute small">
+    <li>Зайди с запомненного устройства или из доверенной сети, открой замок на время в «Доступ» и войди отсюда через SSO.</li>
+    <li>С сервера: <code>aegis panel open 1h</code>.</li>
+  </ul>
+</div>
+{{end}}
