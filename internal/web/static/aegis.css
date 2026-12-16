@@ -1,3 +1,6 @@
+/* v0.4.1: Onest из брендбука — свои файлы (OFL-1.1, OFL-Onest.txt), без внешних CDN. */
+@font-face{font-family:Onest;font-style:normal;font-display:swap;font-weight:100 900;src:url(/static/onest-cyrillic.woff2) format("woff2-variations");unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
+@font-face{font-family:Onest;font-style:normal;font-display:swap;font-weight:100 900;src:url(/static/onest-latin.woff2) format("woff2-variations");unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
 /* Aegis: тёмная и светлая темы, бенто-карточки, телефон 390 px. */
 :root{color-scheme:light dark;
 --bg:light-dark(#eef0f3,#0d0e12);--card:light-dark(#fff,#16181e);--line:light-dark(#e2e4e9,#262932);
@@ -147,17 +150,17 @@ body.bare{display:grid;place-items:center;grid-template-columns:minmax(0,1fr)}
 .remember input{flex:1 1 200px}
 .small{font-size:14px}
 
-/* v0.4.1: знак по брендбуку — от 40 px соты, мельче знак сплошной */
-.brand{display:flex;align-items:center;gap:24px;margin:0 0 28px}
-.brand-mark{height:96px;width:auto;display:block}
-.brand-name{font-size:56px;font-weight:800;letter-spacing:-.03em;line-height:1;margin:0}
-.brand-sub{display:block;margin-top:6px;font-size:15px;font-weight:600;color:var(--mute)}
-.brand.sm{gap:16px;margin:0 0 4px}
-.brand.sm .brand-mark{height:48px}
-.brand.sm .brand-name{font-size:32px}
-.brand.sm .brand-sub{font-size:13px;margin-top:2px}
+/* v0.4.1: лок-ап по брендбуку (.lockup): знак в сотах + «Aegis» + «группа TSOY».
+   От 40 px соты, мельче знак сплошной (меню). */
+.brand{display:flex;align-items:center;gap:clamp(14px,2vw,24px);margin:0 0 28px}
+.brand-mark{width:clamp(110px,16vw,190px);height:auto;display:block}
+.brand-name{font-size:clamp(40px,6vw,72px);font-weight:800;letter-spacing:-.04em;line-height:1;margin:0}
+.brand-sub{display:block;font-size:14px;font-weight:600;letter-spacing:0;opacity:.55;margin-top:6px}
+.brand.sm{gap:16px;margin:0 0 8px}
+.brand.sm .brand-mark{width:96px}
+.brand.sm .brand-name{font-size:40px}
+.brand.sm .brand-sub{font-size:13px;margin-top:4px}
 .sr-title{margin-top:0}
-@media(max-width:640px){.brand{gap:16px}.brand-mark{height:56px}.brand-name{font-size:36px}}
 /* Вход и «закрыто»: карточка точно по центру экрана, без бокового меню. */
 body.bare,body.p-login{padding-bottom:0}
 body.bare main,body.p-login main{display:grid;place-items:center;min-height:100vh;max-width:none;padding:16px}
