@@ -60,3 +60,24 @@ $advice = $r ? (json_decode($r, true)['advice'] ?? 'allow') : 'allow';
 ## GET /v1/ip/{ip}
 
 Профиль адреса, история банов и тот же ответ, что у `/v1/check`.
+
+## Вебхуки (v0.3)
+
+Aegis сам сообщает о событиях на адреса из `[[webhook]]` в конфиге:
+`POST` с JSON-телом, подпись — `X-Aegis-Signature: sha256=<hex>`, это
+HMAC-SHA256 от тела с общим секретом. Приёмник считает подпись так же и
+сравнивает за постоянное время. Если приёмник не ответил, событие теряется:
+очередь на 256 событий, агент не ждёт.
+
+```json
+{"type": "ban", "at": "2026-12-16T06:00:00Z",
+ "data": {"ip": "203.0.113.5", "ttl_s": 600, "score": 96, "reason": "неверный пароль root по SSH ×6", "applied": false}}
+```
+
+| type | data |
+|---|---|
+| `ban` | `ip`, `ttl_s`, `score`, `reason`, `applied` (false — режим наблюдения, «был бы бан») |
+| `ban_net` | `net`, `ttl_s`, `reason`, `applied` |
+| `ssh_login` | `user`, `ip`, `method`, `key`, `own` — вход с нового адреса |
+| `audit` | `who`, `action`, `target`, `note` — действие человека в панели или командной строке |
+| `weekly` | `text` — недельный отчёт |

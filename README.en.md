@@ -30,3 +30,13 @@ sudo aegis uninstall -purge                   # back to the original state
 
 Config: `/etc/aegis/aegis.toml` ([example](deploy/aegis.toml), comments in Russian).
 Rollback of every step: [docs/ROLLBACK.md](docs/ROLLBACK.md). License: AGPL-3.0.
+
+## v0.3
+
+Mode switch in the panel (enforce only from an allowlisted address, with
+confirmation), subnet bans (three banned addresses in one /24 within a day),
+per-site AI-crawler rules in nginx (allow / slow 30 rpm / close 1 rpm; http-level
+`limit_req`, site configs untouched, every apply goes through `nginx -t` with
+rollback, enabled separately with `aegis nginx-enable`), country and ASN from
+DB-IP Lite (CC BY 4.0, off by default), admin audit log, signed webhooks, weekly
+report and a health screen.
