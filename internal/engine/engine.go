@@ -21,6 +21,7 @@ import (
 	"github.com/tsoyce/aegis/internal/config"
 	"github.com/tsoyce/aegis/internal/event"
 	"github.com/tsoyce/aegis/internal/geo"
+	"github.com/tsoyce/aegis/internal/learn"
 	"github.com/tsoyce/aegis/internal/notify"
 	"github.com/tsoyce/aegis/internal/score"
 	"github.com/tsoyce/aegis/internal/store"
@@ -35,7 +36,8 @@ type Engine struct {
 	Verifier *bots.Verifier
 	Notify   *notify.Telegram
 	Hooks    *notify.Webhooks
-	Geo      *geo.DB // v0.3: nil, если гео выключено
+	Geo      *geo.DB        // v0.3: nil, если гео выключено
+	Learn    *learn.Learner // v0.5: слой «Опыт»; выключен — ничего не делает
 	geoBusy  atomic.Bool
 	Policy   ban.Policy
 	Now      func() time.Time
@@ -110,6 +112,26 @@ func New(cfg config.Config, st *store.Store, fw ban.Firewall) (*Engine, error) {
 		e.Scorer.Geo = func(ip netip.Addr) (string, bool) {
 			i := e.Geo.Lookup(ip)
 			return i.String(), i.DC
+		}
+	}
+	e.Learn = learn.New(cfg.Learn)
+	e.Learn.Store = st
+	e.Learn.Safe = al.Allowed
+	if e.Geo != nil {
+		e.Learn.Geo = func(ip netip.Addr) (uint, bool) {
+			i := e.Geo.Lookup(ip)
+			return i.ASN, i.DC
+		}
+	}
+	if st != nil {
+		e.Learn.Tenured = func(now time.Time) map[string]bool {
+			m, _ := st.Tenured(now.Add(-7*24*time.Hour), now.Add(-24*time.Hour))
+			return m
+		}
+	}
+	if cfg.Learn.Enabled {
+		if err := e.Learn.Load(time.Now()); err != nil {
+			log.Printf("опыт: загрузка: %v", err)
 		}
 	}
 	e.Hooks = &notify.Webhooks{}
@@ -250,6 +272,8 @@ func (e *Engine) Run(ctx context.Context) {
 	flush := time.NewTicker(time.Second)
 	profiles := time.NewTicker(30 * time.Second)
 	hourly := time.NewTicker(time.Hour)
+	learnT := time.NewTicker(time.Minute)
+	defer learnT.Stop()
 	defer flush.Stop()
 	defer profiles.Stop()
 	defer hourly.Stop()
@@ -273,6 +297,15 @@ func (e *Engine) Run(ctx context.Context) {
 			e.flushProfiles()
 		case <-hourly.C:
 			e.housekeep()
+		case <-learnT.C:
+			// v0.5: ночной сон опыта — в своей горутине, движок не ждёт.
+			if e.Learn.Due(e.Now()) {
+				go func() {
+					st := e.Learn.Sleep(e.Now())
+					log.Printf("опыт: сон — модель %d, меток %d (плохих %d, хороших %d), голосов %d, признаков %d, действует %d, за %s",
+						st.Model, st.Labels, st.Bad, st.Good, st.Voters, st.Features, st.Active, st.Took.Round(time.Millisecond))
+				}()
+			}
 		}
 	}
 }
@@ -304,6 +337,15 @@ func (e *Engine) Handle(ev event.Event) {
 	if ev.Kind == event.SSHAccepted {
 		e.login(ev, own)
 	}
+	// v0.5: опыт — в тени: считает «добавил бы», в счёт не идёт.
+	e.Learn.Observe(ev, own, sc)
+	if st != nil && sc > 0 {
+		for _, k := range hardReasons {
+			if st.Has(k) {
+				e.Learn.Label(ev.IP, true, 1, "rule:"+k, now)
+			}
+		}
+	}
 
 	b := bots.Bot{}
 	if ev.Source == event.SourceWeb {
@@ -329,6 +371,10 @@ func (e *Engine) Handle(ev event.Event) {
 	}
 	e.record(ev, b, st, int(sc+0.5))
 }
+
+// hardReasons — причины, которые сами по себе доказывают злой умысел:
+// метки «плохой» для опыта с силой 1.
+var hardReasons = []string{"ssh_root", "scan", "fake_bot", "app_signup_bot", "app_blocked"}
 
 func (e *Engine) record(ev event.Event, b bots.Bot, st *score.State, sc int) {
 	bucket := ""
@@ -359,6 +405,9 @@ func (e *Engine) record(ev event.Event, b bots.Bot, st *score.State, sc int) {
 func (e *Engine) login(ev event.Event, own bool) {
 	if e.Store == nil {
 		return
+	}
+	if ev.Method == "publickey" {
+		e.Learn.Label(ev.IP, false, 1, "ssh_key", ev.Time)
 	}
 	isNew := e.Store.Login(ev.User, ev.IP.String(), ev.Time)
 	if isNew {
@@ -415,6 +464,8 @@ func (e *Engine) decide(st *score.State, now time.Time, sc float64) {
 	if applied {
 		verb = "бан"
 	}
+	// Опыт в v0.5 в счёт не входит: его доля в решении — 0.
+	e.Learn.Banned(ip, 0, now)
 	e.Notify.Digest(fmt.Sprintf("%s %s на %s: %s", verb, ip, human(ttl), first(parts)))
 	e.hook("ban", map[string]any{"ip": ip.String(), "ttl_s": int(ttl.Seconds()), "score": int(sc + 0.5), "reason": reason, "applied": applied})
 	e.crowdAdd(ip, now)
@@ -530,6 +581,7 @@ func (e *Engine) applyVerdict(r verifyResult) {
 		e.mu.Lock()
 		e.Scorer.GenuineBot(r.ip, now)
 		e.mu.Unlock()
+		e.Learn.Label(r.ip, false, 0.8, "bot_ok", now)
 	case bots.Fake:
 		if own, _ := e.Allow.Allowed(r.ip); own {
 			return
@@ -538,6 +590,7 @@ func (e *Engine) applyVerdict(r verifyResult) {
 		st := e.Scorer.FakeBot(r.ip, now, r.bot.Name, r.host)
 		sc := e.Scorer.Score(st, now)
 		e.mu.Unlock()
+		e.Learn.Label(r.ip, true, 1, "rule:fake_bot", now)
 		if e.Scorer.Level(sc) == score.Ban {
 			e.decide(st, now, sc)
 		}
@@ -551,6 +604,9 @@ func (e *Engine) Pending() []store.Row { return e.rows }
 func (e *Engine) Flush() { e.flush() }
 
 func (e *Engine) flush() {
+	if err := e.Learn.Flush(); err != nil {
+		log.Printf("опыт: запись: %v", err)
+	}
 	if e.Store == nil || (len(e.rows) == 0 && len(e.roll) == 0) {
 		e.rows = e.rows[:0]
 		return
@@ -668,12 +724,14 @@ type Snapshot struct {
 	Net     string // забанен вместе с подсетью
 	Own     string
 	Geo     geo.Info
+	Learn   learn.Assessment // v0.5: что добавил бы опыт (тень)
 }
 
 func (e *Engine) IPSnapshot(ip netip.Addr) Snapshot {
 	now := e.Now()
 	var s Snapshot
 	s.Geo = e.Geo.Lookup(ip)
+	s.Learn = e.Learn.Explain(ip, now)
 	if ok, why := e.Allow.Allowed(ip); ok {
 		s.Own = why
 	}
@@ -711,6 +769,7 @@ func (e *Engine) ManualBan(ip netip.Addr, ttl time.Duration, note string) (bool,
 	e.mu.Lock()
 	e.banned[ip] = now.Add(ttl)
 	e.mu.Unlock()
+	e.Learn.Label(ip, true, 1, "manual", now)
 	if note == "" {
 		note = "вручную"
 	}
@@ -764,6 +823,8 @@ func (e *Engine) Unban(ip netip.Addr) error {
 	delete(e.banned, ip)
 	e.Scorer.Reset(ip)
 	e.mu.Unlock()
+	// Снятый руками бан — ошибка правил или опыта: адрес свой.
+	e.Learn.Label(ip, false, 1, "unban", now)
 	if err := e.Banner.Unban(ip); err != nil && e.Enforcing() {
 		return err
 	}
@@ -784,6 +845,7 @@ func (e *Engine) AddAllow(cidr, note string) error {
 	}
 	e.Allow.Add(p.String(), note)
 	if p.IsSingleIP() {
+		e.Learn.Label(p.Addr(), false, 1, "allow", e.Now())
 		e.Unban(p.Addr())
 	}
 	if e.Enforcing() {

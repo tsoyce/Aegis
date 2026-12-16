@@ -164,3 +164,5 @@ body.bare{display:grid;place-items:center;grid-template-columns:minmax(0,1fr)}
 /* Вход и «закрыто»: карточка точно по центру экрана, без бокового меню. */
 body.bare,body.p-login{padding-bottom:0}
 body.bare main,body.p-login main{display:grid;place-items:center;min-height:100vh;max-width:none;padding:16px}
+/* v0.5: опыт в карточке адреса — тень, поэтому приглушённо */
+.learn p{margin:12px 0}.learn .why b{color:var(--mute)}.learn .note{margin:8px 0 12px}

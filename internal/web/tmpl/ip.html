@@ -24,6 +24,16 @@
   {{with .Prof.Sites}}<div class="w"><span class="k">Сайты</span>{{.}}</div>{{end}}
 </div>
 {{end}}
+{{with .Snap.Learn}}{{if ne .Mode "off"}}
+<h2>Опыт <span class="chip c-w">тень</span></h2>
+<div class="card learn">
+  {{if .Safe}}<p class="mute">Свой адрес ({{.Safe}}): опыт ему баллов не добавляет.</p>
+  {{else if .Reasons}}<p>Добавил бы к счёту <b>+{{printf "%.0f" .Extra}}</b>. Пока это только наблюдение: в счёт и баны не идёт.</p>
+  <ul class="why">{{range .Reasons}}<li>{{.Text}}<b>+{{printf "%.0f" .Points}}</b></li>{{end}}</ul>
+  {{else}}<p class="mute">Не похож на прошлых нападавших.{{if eq .Model 0}} Модели ещё нет: первая появится после ночного пересчёта.{{end}}</p>{{end}}
+  {{if .Model}}<p class="note">Модель {{.Model}} · как это устроено — docs/LEARNING.md</p>{{end}}
+</div>
+{{end}}{{end}}
 {{if .Bans}}
 <h2>Баны</h2>
 <div class="card list">{{range .Bans}}<div class="li"><span>{{date .At}}</span><span>{{if .Applied}}бан{{else}}был бы бан{{end}} · {{.By}}</span><span class="mute grow">{{.Reason}}</span></div>{{end}}</div>

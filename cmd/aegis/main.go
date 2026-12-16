@@ -53,6 +53,10 @@ const usage = `aegis — страж сервера
   aegis mode observe|enforce переключить режим (запоминается)
   aegis panel [open 1h|lock] замок панели: состояние, открыть на время (до суток), закрыть
   aegis weekly              недельный отчёт (тот, что уходит в Telegram)
+  aegis learn status        опыт: детекторы, модель, метрики за 14 дней
+  aegis learn explain IP    что опыт думает об адресе и почему
+  aegis learn replay [-since 336h] повтор на истории из базы: метрики без агента
+  aegis learn sleep         ночной пересчёт сейчас
   aegis check               проверить конфиг
   aegis geo-update          скачать базы стран и сетей (DB-IP Lite)
   aegis nginx-enable        разрешить панели применять правила ботов в nginx
@@ -131,6 +135,8 @@ func main() {
 		call("POST", "/api/resume", nil)
 	case "weekly":
 		weekly()
+	case "learn":
+		learnCmd(load, pos, fs)
 	case "panel":
 		// v0.4: замок панели с сервера — на случай, если доверенных мест под рукой нет.
 		switch {
@@ -199,6 +205,48 @@ func main() {
 	default:
 		fmt.Print(usage)
 		os.Exit(2)
+	}
+}
+
+// learnCmd — v0.5: команды слоя «Опыт».
+func learnCmd(load func() config.Config, pos []string, fs *flag.FlagSet) {
+	sub := "status"
+	if len(pos) > 0 {
+		sub = pos[0]
+	}
+	switch sub {
+	case "status":
+		call("GET", "/api/learn", nil)
+	case "explain":
+		if len(pos) < 2 {
+			log.Fatal("aegis learn explain IP")
+		}
+		call("GET", "/api/learn/ip/"+pos[1], nil)
+	case "sleep":
+		call("POST", "/api/learn/sleep", nil)
+	case "replay":
+		c := load()
+		since := 14 * 24 * time.Hour
+		fs.Visit(func(f *flag.Flag) { // -since задан явно; по умолчанию — 14 дней (срок сырых событий)
+			if f.Name == "since" {
+				since, _ = time.ParseDuration(f.Value.String())
+			}
+		})
+		st, err := store.Open(c.DataDir)
+		if err != nil {
+			log.Fatalf("хранилище: %v", err)
+		}
+		defer st.Close()
+		now := time.Now()
+		start := time.Now()
+		r, err := engine.Replay(c, st, now.Add(-since), now)
+		if err != nil {
+			log.Fatalf("повтор: %v", err)
+		}
+		r.Print(os.Stdout)
+		fmt.Printf("\nЗаняло %s. Ничего не записано, фаервол не тронут.\n", time.Since(start).Round(time.Second))
+	default:
+		log.Fatal("aegis learn status|explain IP|replay [-since 336h]|sleep")
 	}
 }
 

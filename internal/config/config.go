@@ -10,6 +10,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/tsoyce/aegis/internal/allow"
+	"github.com/tsoyce/aegis/internal/learn"
 	"github.com/tsoyce/aegis/internal/score"
 )
 
@@ -121,6 +122,9 @@ type Config struct {
 		Secret string   `toml:"secret"`
 		Events []string `toml:"events"` // ban, ban_net, audit, ssh_login; пусто — все
 	} `toml:"webhook"`
+
+	// v0.5: слой «Опыт» — docs/LEARNING.md.
+	Learn learn.Config `toml:"learn"`
 }
 
 // Default — значения, с которыми агент работает без конфига.
@@ -150,6 +154,7 @@ func Default() Config {
 	c.Telegram.Weekly = true
 	c.Geo.Update = true
 	c.SSO.MinLevel = 70
+	c.Learn = learn.DefaultConfig()
 	return c
 }
 
@@ -195,7 +200,7 @@ func (c Config) Validate() error {
 	if len(c.Ban.Steps) == 0 {
 		return fmt.Errorf("ban.steps пуст")
 	}
-	return nil
+	return c.Learn.Validate(t.Limit)
 }
 
 // Enforce — боевой режим.

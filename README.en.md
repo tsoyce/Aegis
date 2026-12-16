@@ -30,7 +30,7 @@ sudo aegis uninstall -purge                   # back to the original state
 
 Config: `/etc/aegis/aegis.toml` ([example](deploy/aegis.toml), comments in Russian).
 Rollback of every step: [docs/ROLLBACK.md](docs/ROLLBACK.md). License: AGPL-3.0.
-Learning from past attacks (design for v0.5–v0.7, in Russian): [docs/LEARNING.md](docs/LEARNING.md).
+Learning from past attacks (v0.5 shadow mode done, v0.6–v0.7 planned; in Russian): [docs/LEARNING.md](docs/LEARNING.md).
 
 ## v0.3
 

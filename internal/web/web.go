@@ -181,6 +181,27 @@ func (s *Server) Control() http.Handler {
 	})
 	m.HandleFunc("GET /v1/ip/{ip}", s.apiIP)
 	m.HandleFunc("POST /v1/check", s.apiCheck)
+	// v0.5: слой «Опыт».
+	m.HandleFunc("GET /api/learn", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"status": s.E.Learn.Status(time.Now()), "top": s.E.Learn.Top(15)})
+	})
+	m.HandleFunc("GET /api/learn/ip/{ip}", func(w http.ResponseWriter, r *http.Request) {
+		ip, err := netip.ParseAddr(r.PathValue("ip"))
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": "нужен адрес"})
+			return
+		}
+		writeJSON(w, 200, s.E.Learn.Explain(ip.Unmap(), time.Now()))
+	})
+	m.HandleFunc("POST /api/learn/sleep", func(w http.ResponseWriter, r *http.Request) {
+		if !s.E.Learn.Cfg.Enabled {
+			writeJSON(w, 409, map[string]string{"error": "опыт выключен: [learn] enabled = true"})
+			return
+		}
+		st := s.E.Learn.Sleep(time.Now())
+		s.E.Audit("root", "learn_sleep", "", fmt.Sprintf("модель %d", st.Model))
+		writeJSON(w, 200, st)
+	})
 	return m
 }
 

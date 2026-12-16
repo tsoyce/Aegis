@@ -120,3 +120,20 @@ update = true
 # url = "https://example.com/aegis-hook"
 # secret = "общий-секрет"
 # events = ["ban", "ssh_login"]
+
+[learn]
+# v0.5 «Опыт»: Aegis запоминает схемы прошлых атак (пути, сети, клиенты,
+# повторные визиты) и считает, на сколько поднял бы счёт похожего адреса.
+# Пока только тень: в счёт и баны не идёт, видно в карточке адреса и в
+# `aegis learn status`. Как устроено — docs/LEARNING.md.
+enabled = false
+cap = 35            # потолок вклада опыта (не выше «ограничить» минус 5)
+sleep_at = "04:00"  # ночной пересчёт по времени сервера
+n_min = 5           # меньше плохих адресов — признак молчит
+max_step = 5        # насколько признак меняется за ночь
+
+[learn.detectors]   # off | shadow (совет и бой — v0.7)
+paths = "shadow"
+nets = "shadow"
+client = "shadow"
+recidive = "shadow"

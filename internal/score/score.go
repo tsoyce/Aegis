@@ -134,6 +134,9 @@ var DefaultScanner = []string{
 	"/setup.cgi", "/GponForm", "/autodiscover/", "/telescope/requests", "/_ignition/",
 }
 
+// Has — есть ли у адреса причина key (v0.5: жёсткие причины — метки опыта).
+func (st *State) Has(key string) bool { _, ok := st.reasons[key]; return ok }
+
 // Get — состояние адреса (nil, если не видели).
 func (s *Scorer) Get(ip netip.Addr) *State { return s.ips[ip] }
 
