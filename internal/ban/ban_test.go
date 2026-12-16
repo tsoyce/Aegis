@@ -88,3 +88,21 @@ func TestSetupScript(t *testing.T) {
 		t.Fatal("panic не удаляет таблицу")
 	}
 }
+
+func TestBanNet(t *testing.T) {
+	al, _ := allow.New([]string{"198.51.100.7"})
+	r := &rec{}
+	b := &Banner{Enforce: on, FW: &NFT{Table: "aegis", Run: r.run}, Allow: al}
+	if _, err := b.BanNet(netip.MustParsePrefix("203.0.0.0/16"), time.Hour); err == nil {
+		t.Fatal("принята слишком широкая подсеть")
+	}
+	if _, err := b.BanNet(netip.MustParsePrefix("198.51.100.0/24"), time.Hour); !errors.Is(err, ErrAllowed) {
+		t.Fatalf("подсеть со своим адресом: %v", err)
+	}
+	if ok, err := b.BanNet(netip.MustParsePrefix("203.0.113.9/24"), time.Hour); !ok || err != nil {
+		t.Fatalf("обычная /24: %v %v", ok, err)
+	}
+	if len(r.scripts) != 1 || !strings.Contains(r.scripts[0], "net4 { 203.0.113.0/24 timeout 3600s }") {
+		t.Fatalf("скрипт: %q", r.scripts)
+	}
+}

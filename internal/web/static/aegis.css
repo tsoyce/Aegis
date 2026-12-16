@@ -115,3 +115,4 @@ select,input{font:inherit;color:var(--ink);background:var(--card);border:1px sol
 .confirm{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
 .confirm label{display:flex;gap:8px;align-items:center;min-height:44px}
 .confirm input[type=checkbox]{min-height:0;width:20px;height:20px}
+.btn.sm{min-height:36px;padding:4px 12px;font-size:14px}

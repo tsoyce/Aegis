@@ -39,11 +39,13 @@ type Engine struct {
 	In   chan event.Event
 	Feed *Feed
 
-	mu       sync.Mutex // Scorer, banned
-	banned   map[netip.Addr]time.Time
-	verify   chan verifyJob
-	verified chan verifyResult
-	pending  map[netip.Addr]bool
+	mu        sync.Mutex // Scorer, banned, bannedNet, crowd
+	banned    map[netip.Addr]time.Time
+	bannedNet map[netip.Prefix]time.Time
+	crowd     map[netip.Prefix]map[netip.Addr]time.Time
+	verify    chan verifyJob
+	verified  chan verifyResult
+	pending   map[netip.Addr]bool
 
 	rows  []store.Row
 	roll  map[store.Rollup]int
@@ -89,7 +91,8 @@ func New(cfg config.Config, st *store.Store, fw ban.Firewall) (*Engine, error) {
 	e := &Engine{
 		Cfg: cfg, Scorer: sc, Allow: al, Store: st, Verifier: bots.NewVerifier(), Policy: pol,
 		Now: time.Now, In: make(chan event.Event, 8192), Feed: NewFeed(),
-		banned: map[netip.Addr]time.Time{}, verify: make(chan verifyJob, 256),
+		banned: map[netip.Addr]time.Time{}, bannedNet: map[netip.Prefix]time.Time{},
+		crowd: map[netip.Prefix]map[netip.Addr]time.Time{}, verify: make(chan verifyJob, 256),
 		verified: make(chan verifyResult, 256), pending: map[netip.Addr]bool{},
 		roll: map[store.Rollup]int{}, dirty: map[netip.Addr]int{}, quiet: map[string]bool{},
 		Notify: &notify.Telegram{Token: cfg.Telegram.Token, ChatID: cfg.Telegram.ChatID, Every: cfg.Telegram.Every.Duration},
@@ -155,6 +158,7 @@ func (e *Engine) SetMode(mode string) error {
 	// Забыть «был бы бан» из наблюдения, оставить только настоящие баны.
 	e.mu.Lock()
 	e.banned = map[netip.Addr]time.Time{}
+	e.bannedNet = map[netip.Prefix]time.Time{}
 	e.mu.Unlock()
 	e.enforce.Store(true)
 	return e.Setup()
@@ -171,7 +175,11 @@ func (e *Engine) Setup() error {
 			if enf && !b.Applied {
 				continue // «был бы бан» из наблюдения в фаервол не переносим
 			}
-			if a, err := netip.ParseAddr(b.IP); err == nil && b.Until.After(e.banned[a]) {
+			if p, err := netip.ParsePrefix(b.IP); err == nil {
+				if b.Until.After(e.bannedNet[p]) {
+					e.bannedNet[p] = b.Until
+				}
+			} else if a, err := netip.ParseAddr(b.IP); err == nil && b.Until.After(e.banned[a]) {
 				e.banned[a] = b.Until
 			}
 		}
@@ -188,7 +196,18 @@ func (e *Engine) Setup() error {
 	for ip, u := range e.banned {
 		restore[ip] = u
 	}
+	restoreNet := make(map[netip.Prefix]time.Time, len(e.bannedNet))
+	for p, u := range e.bannedNet {
+		restoreNet[p] = u
+	}
 	e.mu.Unlock()
+	for p, until := range restoreNet {
+		if ttl := until.Sub(now); ttl > time.Second {
+			if _, err := e.Banner.BanNet(p, ttl); err != nil {
+				log.Printf("восстановление бана %s: %v", p, err)
+			}
+		}
+	}
 	for ip, until := range restore {
 		if ttl := until.Sub(now); ttl > time.Second {
 			if _, err := e.Banner.Ban(ip, ttl); err != nil {
@@ -366,6 +385,75 @@ func (e *Engine) decide(st *score.State, now time.Time, sc float64) {
 		verb = "бан"
 	}
 	e.Notify.Digest(fmt.Sprintf("%s %s на %s: %s", verb, ip, human(ttl), first(parts)))
+	e.crowdAdd(ip, now)
+}
+
+// crowdAdd — учёт забаненных адресов по подсетям. v0.3: в SSO нашлись боты,
+// которые каждый раз приходят с нового адреса одной хостинговой /24, —
+// бан по одному адресу против них бесполезен.
+func (e *Engine) crowdAdd(ip netip.Addr, now time.Time) {
+	n := e.Cfg.Ban.Crowd
+	if n <= 0 {
+		return
+	}
+	p, _ := ip.Prefix(netBits(ip))
+	win := e.Cfg.Ban.CrowdWindow.Duration
+	e.mu.Lock()
+	m := e.crowd[p]
+	if m == nil {
+		m = map[netip.Addr]time.Time{}
+		e.crowd[p] = m
+	}
+	m[ip] = now
+	var ips []string
+	for a, t := range m {
+		if now.Sub(t) > win {
+			delete(m, a)
+			continue
+		}
+		ips = append(ips, a.String())
+	}
+	until, banned := e.bannedNet[p]
+	e.mu.Unlock()
+	if len(ips) < n || (banned && until.After(now)) {
+		return
+	}
+	sort.Strings(ips)
+	e.decideNet(p, now, fmt.Sprintf("из подсети забанено %d адресов за %s: %s", len(ips), human(win), strings.Join(ips, ", ")))
+}
+
+func netBits(ip netip.Addr) int {
+	if ip.Is4() {
+		return 24
+	}
+	return 48
+}
+
+func (e *Engine) decideNet(p netip.Prefix, now time.Time, reason string) {
+	prev := 0
+	if e.Store != nil {
+		prev = e.Store.BanCount(p.String(), now.Add(-e.Policy.Memory))
+	}
+	ttl := e.Policy.Next(prev)
+	applied, err := e.Banner.BanNet(p, ttl)
+	e.mu.Lock()
+	if err != nil {
+		// Подсеть задевает свой адрес: не пытаться снова до конца окна.
+		e.bannedNet[p] = now.Add(e.Cfg.Ban.CrowdWindow.Duration)
+		e.mu.Unlock()
+		log.Printf("бан подсети %s: %v", p, err)
+		return
+	}
+	e.bannedNet[p] = now.Add(ttl)
+	e.mu.Unlock()
+	if e.Store != nil {
+		e.Store.AddBan(store.Ban{IP: p.String(), At: now, Until: now.Add(ttl), Score: 100, Reason: reason, Applied: applied, By: "auto"})
+	}
+	verb := "был бы бан"
+	if applied {
+		verb = "бан"
+	}
+	e.Notify.Digest(fmt.Sprintf("%s подсети %s на %s: %s", verb, p, human(ttl), reason))
 }
 
 func first(xs []string) string {
@@ -485,6 +573,21 @@ func (e *Engine) housekeep() {
 			delete(e.banned, ip)
 		}
 	}
+	for p, u := range e.bannedNet {
+		if u.Before(now) {
+			delete(e.bannedNet, p)
+		}
+	}
+	for p, m := range e.crowd {
+		for a, t := range m {
+			if now.Sub(t) > e.Cfg.Ban.CrowdWindow.Duration {
+				delete(m, a)
+			}
+		}
+		if len(m) == 0 {
+			delete(e.crowd, p)
+		}
+	}
 	e.mu.Unlock()
 	if e.Store != nil {
 		if err := e.Store.Retain(now, e.Cfg.Store.Events.Duration, e.Cfg.Store.Profiles.Duration, e.Cfg.Store.Rollups.Duration); err != nil {
@@ -502,6 +605,7 @@ type Snapshot struct {
 	BotOK   bots.Verdict
 	Hits    int
 	Banned  time.Time
+	Net     string // забанен вместе с подсетью
 	Own     string
 }
 
@@ -515,6 +619,11 @@ func (e *Engine) IPSnapshot(ip netip.Addr) Snapshot {
 	defer e.mu.Unlock()
 	if u, ok := e.banned[ip]; ok && u.After(now) {
 		s.Banned = u
+	}
+	for p, u := range e.bannedNet {
+		if p.Contains(ip) && u.After(now) && u.After(s.Banned) {
+			s.Banned, s.Net = u, p.String()
+		}
 	}
 	st := e.Scorer.Get(ip)
 	if st == nil {
@@ -545,6 +654,45 @@ func (e *Engine) ManualBan(ip netip.Addr, ttl time.Duration, note string) (bool,
 	}
 	_, err = e.Store.AddBan(store.Ban{IP: ip.String(), At: now, Until: now.Add(ttl), Reason: note, Applied: applied, By: "manual"})
 	return applied, err
+}
+
+// ManualBanNet — бан подсети вручную.
+func (e *Engine) ManualBanNet(p netip.Prefix, ttl time.Duration, note string) (bool, error) {
+	now := e.Now()
+	p = p.Masked()
+	if ttl <= 0 {
+		ttl = e.Policy.Next(e.Store.BanCount(p.String(), now.Add(-e.Policy.Memory)))
+	}
+	applied, err := e.Banner.BanNet(p, ttl)
+	if err != nil {
+		return false, err
+	}
+	e.mu.Lock()
+	e.bannedNet[p] = now.Add(ttl)
+	e.mu.Unlock()
+	if note == "" {
+		note = "вручную"
+	}
+	_, err = e.Store.AddBan(store.Ban{IP: p.String(), At: now, Until: now.Add(ttl), Reason: note, Applied: applied, By: "manual"})
+	return applied, err
+}
+
+// Lift снимает бан адреса или подсети по записи из списка банов.
+func (e *Engine) Lift(target string) error {
+	if p, err := netip.ParsePrefix(target); err == nil {
+		e.mu.Lock()
+		delete(e.bannedNet, p)
+		e.mu.Unlock()
+		if err := e.Banner.UnbanNet(p); err != nil && e.Enforcing() {
+			return err
+		}
+		return e.Store.LiftBan(p.String(), e.Now())
+	}
+	a, err := netip.ParseAddr(target)
+	if err != nil {
+		return fmt.Errorf("%q — не адрес и не подсеть", target)
+	}
+	return e.Unban(a.Unmap())
 }
 
 // Unban снимает бан и сбрасывает счёт.
@@ -607,6 +755,11 @@ func (e *Engine) ActiveBans() int {
 	defer e.mu.Unlock()
 	n := 0
 	for _, u := range e.banned {
+		if u.After(now) {
+			n++
+		}
+	}
+	for _, u := range e.bannedNet {
 		if u.After(now) {
 			n++
 		}

@@ -90,6 +90,7 @@ func New(e *engine.Engine) (*Server, error) {
 		"deg":       func(v int) int { return v * 360 / 100 },
 		"levelname": levelName,
 		"dur":       func(d time.Duration) string { return engineHuman(d) },
+		"isnet":     func(s string) bool { return strings.Contains(s, "/") },
 	}
 	pages, _ := fs.Glob(tmplFS, "tmpl/*.html")
 	for _, p := range pages {
@@ -124,6 +125,7 @@ func (s *Server) Panel() http.Handler {
 	m.HandleFunc("GET /ip/{ip}", s.auth(s.ipCard))
 	m.HandleFunc("POST /ip/{ip}", s.auth(s.csrf(s.ipAction)))
 	m.HandleFunc("GET /bans", s.auth(s.bans))
+	m.HandleFunc("POST /bans/lift", s.auth(s.csrf(s.liftBan)))
 	m.HandleFunc("GET /ssh", s.auth(s.ssh))
 	m.HandleFunc("GET /mode", s.auth(s.modePage))
 	m.HandleFunc("POST /mode", s.auth(s.csrf(s.modeSet)))
@@ -583,7 +585,16 @@ func (s *Server) bans(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	active, _ := s.S.Bans(now, true, 500)
 	recent, _ := s.S.Bans(now, false, 100)
-	s.render(w, r, "bans", map[string]any{"Title": "Баны", "Active": active, "Recent": recent})
+	s.render(w, r, "bans", map[string]any{"Title": "Баны", "Active": active, "Recent": recent, "Msg": r.URL.Query().Get("m")})
+}
+
+func (s *Server) liftBan(w http.ResponseWriter, r *http.Request) {
+	t := r.FormValue("target")
+	msg := t + ": бан снят"
+	if err := s.E.Lift(t); err != nil {
+		msg = err.Error()
+	}
+	http.Redirect(w, r, "/bans?m="+urlq(msg), http.StatusSeeOther)
 }
 
 func (s *Server) ssh(w http.ResponseWriter, r *http.Request) {
@@ -725,6 +736,10 @@ type ipReq struct {
 }
 
 func readIP(r *http.Request) (ipReq, netip.Addr, error) {
+	return readIPBody(r)
+}
+
+func readIPBody(r *http.Request) (ipReq, netip.Addr, error) {
 	var q ipReq
 	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<16)).Decode(&q); err != nil {
 		return q, netip.Addr{}, err
@@ -755,17 +770,33 @@ func prefixes(ps []netip.Prefix) []string {
 }
 
 func (s *Server) apiBan(w http.ResponseWriter, r *http.Request) {
-	q, ip, err := readIP(r)
-	if err != nil {
+	var q ipReq
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<16)).Decode(&q); err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
 	var ttl time.Duration
+	var err error
 	if q.TTL != "" {
 		if ttl, err = time.ParseDuration(q.TTL); err != nil {
 			writeJSON(w, 400, map[string]string{"error": "ttl: " + err.Error()})
 			return
 		}
+	}
+	if p, perr := netip.ParsePrefix(strings.TrimSpace(q.IP)); perr == nil {
+		applied, err := s.E.ManualBanNet(p, ttl, q.Note)
+		if err != nil {
+			writeJSON(w, 409, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"net": p.Masked().String(), "applied": applied})
+		return
+	}
+	ip, err := netip.ParseAddr(strings.TrimSpace(q.IP))
+	ip = ip.Unmap()
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
 	}
 	applied, err := s.E.ManualBan(ip, ttl, q.Note)
 	if err != nil {
@@ -776,15 +807,16 @@ func (s *Server) apiBan(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) apiUnban(w http.ResponseWriter, r *http.Request) {
-	_, ip, err := readIP(r)
+	var q ipReq
+	err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<16)).Decode(&q)
 	if err == nil {
-		err = s.E.Unban(ip)
+		err = s.E.Lift(strings.TrimSpace(q.IP))
 	}
 	if err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ip": ip.String(), "unbanned": true})
+	writeJSON(w, 200, map[string]any{"target": q.IP, "unbanned": true})
 }
 
 func (s *Server) apiAllow(w http.ResponseWriter, r *http.Request) {

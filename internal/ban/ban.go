@@ -46,7 +46,19 @@ type Firewall interface {
 	Setup(allow []netip.Prefix) error
 	Ban(ip netip.Addr, ttl time.Duration) error
 	Unban(ip netip.Addr) error
+	BanNet(p netip.Prefix, ttl time.Duration) error
+	UnbanNet(p netip.Prefix) error
 	Teardown() error
+}
+
+// MinBits — уже не банить: /24 для IPv4, /48 для IPv6. Шире — это уже
+// чужие провайдеры целиком (как и в SSO: /7 одной опечаткой закрыла бы
+// пол-интернета).
+func MinBits(p netip.Prefix) int {
+	if p.Addr().Is4() {
+		return 24
+	}
+	return 48
 }
 
 // ErrAllowed — попытка забанить адрес из белого списка.
@@ -72,6 +84,35 @@ func (b *Banner) Ban(ip netip.Addr, ttl time.Duration) (applied bool, err error)
 		return false, err
 	}
 	return true, nil
+}
+
+// BanNet — бан подсети. Не шире MinBits и ни в коем случае не поверх
+// белого списка: подсеть, задевающая хоть один свой адрес, не банится.
+func (b *Banner) BanNet(p netip.Prefix, ttl time.Duration) (bool, error) {
+	p = p.Masked()
+	if p.Bits() < MinBits(p) {
+		return false, fmt.Errorf("подсеть %s слишком широкая: не шире /%d", p, MinBits(p))
+	}
+	for _, a := range b.Allow.Prefixes() {
+		if a.Overlaps(p) {
+			return false, fmt.Errorf("%w: %s задевает %s", ErrAllowed, p, a)
+		}
+	}
+	if b.Enforce == nil || !b.Enforce() || b.FW == nil || (b.Paused != nil && b.Paused()) {
+		return false, nil
+	}
+	if err := b.FW.BanNet(p, ttl); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// UnbanNet снимает бан подсети.
+func (b *Banner) UnbanNet(p netip.Prefix) error {
+	if b.FW == nil {
+		return nil
+	}
+	return b.FW.UnbanNet(p.Masked())
 }
 
 // Unban снимает бан, если фаервол есть.
@@ -123,9 +164,12 @@ func (n *NFT) Setup(allowed []netip.Prefix) error {
 	fmt.Fprintf(&b, "\tset allow6 { type ipv6_addr; flags interval;%s }\n", elems(a6))
 	b.WriteString("\tset ban4 { type ipv4_addr; flags timeout; }\n")
 	b.WriteString("\tset ban6 { type ipv6_addr; flags timeout; }\n")
+	b.WriteString("\tset net4 { type ipv4_addr; flags interval, timeout; }\n")
+	b.WriteString("\tset net6 { type ipv6_addr; flags interval, timeout; }\n")
 	b.WriteString("\tchain input {\n\t\ttype filter hook input priority -5; policy accept;\n")
 	b.WriteString("\t\tip saddr @allow4 return\n\t\tip6 saddr @allow6 return\n")
-	b.WriteString("\t\tip saddr @ban4 counter drop\n\t\tip6 saddr @ban6 counter drop\n\t}\n}\n")
+	b.WriteString("\t\tip saddr @ban4 counter drop\n\t\tip6 saddr @ban6 counter drop\n")
+	b.WriteString("\t\tip saddr @net4 counter drop\n\t\tip6 saddr @net6 counter drop\n\t}\n}\n")
 	return n.Run(b.String())
 }
 
@@ -163,6 +207,30 @@ func (n *NFT) Unban(ip netip.Addr) error {
 	s := n.set(ip)
 	// add перед delete — чтобы снятие отсутствующего бана не было ошибкой.
 	return n.Run(fmt.Sprintf("add element inet %[1]s %[2]s { %[3]s timeout 1s }\ndelete element inet %[1]s %[2]s { %[3]s }\n", n.Table, s, ip))
+}
+
+func netSet(p netip.Prefix) string {
+	if p.Addr().Is4() {
+		return "net4"
+	}
+	return "net6"
+}
+
+// BanNet — подсеть в интервальный набор с таймаутом; повтор продлевает.
+func (n *NFT) BanNet(p netip.Prefix, ttl time.Duration) error {
+	p = p.Masked()
+	sec := int(ttl.Seconds())
+	if sec < 1 {
+		sec = 1
+	}
+	return n.Run(fmt.Sprintf("add element inet %[1]s %[2]s { %[3]s timeout %[4]ds }\n"+
+		"delete element inet %[1]s %[2]s { %[3]s }\n"+
+		"add element inet %[1]s %[2]s { %[3]s timeout %[4]ds }\n", n.Table, netSet(p), p, sec))
+}
+
+func (n *NFT) UnbanNet(p netip.Prefix) error {
+	p = p.Masked()
+	return n.Run(fmt.Sprintf("add element inet %[1]s %[2]s { %[3]s timeout 1s }\ndelete element inet %[1]s %[2]s { %[3]s }\n", n.Table, netSet(p), p))
 }
 
 // Teardown удаляет таблицу целиком: все баны Aegis исчезают разом.

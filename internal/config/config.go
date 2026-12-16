@@ -59,6 +59,10 @@ type Config struct {
 	Ban struct {
 		Steps  []Duration `toml:"steps"`
 		Memory Duration   `toml:"memory"`
+		// Столько разных адресов одной /24 (/48) забанено за crowd_window —
+		// баним всю подсеть. 0 — не банить подсети.
+		Crowd       int      `toml:"crowd"`
+		CrowdWindow Duration `toml:"crowd_window"`
 	} `toml:"ban"`
 
 	Store struct {
@@ -119,6 +123,8 @@ func Default() Config {
 	c.Score.Weights = score.DefaultWeights()
 	c.Ban.Steps = []Duration{{10 * time.Minute}, {time.Hour}, {24 * time.Hour}, {7 * 24 * time.Hour}}
 	c.Ban.Memory = Duration{30 * 24 * time.Hour}
+	c.Ban.Crowd = 3
+	c.Ban.CrowdWindow = Duration{24 * time.Hour}
 	c.Store.Events = Duration{14 * 24 * time.Hour}
 	c.Store.Profiles = Duration{90 * 24 * time.Hour}
 	c.Store.Rollups = Duration{365 * 24 * time.Hour}

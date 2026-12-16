@@ -34,6 +34,9 @@ func TestNFTSyntax(t *testing.T) {
 	n.Ban(netip.MustParseAddr("192.0.2.1"), 600e9)
 	n.Ban(netip.MustParseAddr("2001:db8:1::1"), 600e9)
 	n.Unban(netip.MustParseAddr("192.0.2.1"))
+	n.BanNet(netip.MustParsePrefix("203.0.113.0/24"), 600e9)
+	n.BanNet(netip.MustParsePrefix("2001:db8:2::/48"), 600e9)
+	n.UnbanNet(netip.MustParsePrefix("203.0.113.0/24"))
 	n.Run = check
 	n.Teardown()
 }

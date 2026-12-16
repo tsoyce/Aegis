@@ -167,7 +167,9 @@ func TestModeSwitchNeedsOwnAddress(t *testing.T) {
 
 type nopFW struct{}
 
-func (nopFW) Setup([]netip.Prefix) error          { return nil }
-func (nopFW) Ban(netip.Addr, time.Duration) error { return nil }
-func (nopFW) Unban(netip.Addr) error              { return nil }
-func (nopFW) Teardown() error                     { return nil }
+func (nopFW) Setup([]netip.Prefix) error               { return nil }
+func (nopFW) Ban(netip.Addr, time.Duration) error      { return nil }
+func (nopFW) Unban(netip.Addr) error                   { return nil }
+func (nopFW) BanNet(netip.Prefix, time.Duration) error { return nil }
+func (nopFW) UnbanNet(netip.Prefix) error              { return nil }
+func (nopFW) Teardown() error                          { return nil }

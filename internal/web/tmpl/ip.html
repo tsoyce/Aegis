@@ -4,7 +4,7 @@
   <div class="gauge" style="--deg:{{deg .Snap.Score}}deg"><span>{{.Snap.Score}}</span></div>
   <div>
     <h1 class="ip big">{{.IP}}</h1>
-    <p class="mute">{{levelname .Snap.Level}}{{with .Snap.Bot.Name}} · {{.}}{{end}}{{if .Snap.Own}} · свой ({{.Snap.Own}}){{end}}{{if not .Snap.Banned.IsZero}} · в бане, {{left .Snap.Banned}}{{end}}</p>
+    <p class="mute">{{levelname .Snap.Level}}{{with .Snap.Bot.Name}} · {{.}}{{end}}{{if .Snap.Own}} · свой ({{.Snap.Own}}){{end}}{{if not .Snap.Banned.IsZero}} · в бане{{with .Snap.Net}} вместе с подсетью {{.}}{{end}}, {{left .Snap.Banned}}{{end}}</p>
     <ul class="why">
       {{range .Snap.Reasons}}<li>{{.Text}}{{if gt .Count 1}} ×{{.Count}}{{end}}<b>+{{printf "%.0f" .Points}}</b></li>{{else}}<li class="mute">Причин для подозрений сейчас нет.</li>{{end}}
     </ul>
