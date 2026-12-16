@@ -132,3 +132,6 @@ select,input{font:inherit;color:var(--ink);background:var(--card);border:1px sol
 .health .chip{justify-self:auto}
 .health .d{flex-basis:100%;font-size:13px}
 .banner.warn{background:color-mix(in srgb,var(--acc) 14%,var(--card));border-color:color-mix(in srgb,var(--acc) 40%,var(--line))}
+.bots .list .li{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:4px 12px}
+.bots .list .li .grow{overflow-wrap:anywhere}
+@media(max-width:640px){.bots .actions{bottom:64px}}

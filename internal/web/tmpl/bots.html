@@ -15,10 +15,10 @@
 </div>
 <form method="post" class="bots">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
-<h2>Все сайты</h2>
+<h2>Все сайты · за неделю</h2>
 <div class="card list">
-  <div class="li"><span class="grow"><b>Все ИИ-краулеры</b></span>{{template "act" (pair "a|*|*" .All)}}</div>
-  {{range .Global}}<div class="li"><span class="grow">{{.Name}}</span><span class="mute">{{num .N}} за неделю</span>{{template "act" (pair (printf "a|*|%s" .Name) .Action)}}</div>{{end}}
+  <div class="li"><span class="grow"><b>Все ИИ-краулеры</b></span><span></span>{{template "act" (pair "a|*|*" .All)}}</div>
+  {{range .Global}}<div class="li"><span class="grow">{{.Name}}</span><span class="mute">{{num .N}}</span>{{template "act" (pair (printf "a|*|%s" .Name) .Action)}}</div>{{end}}
 </div>
 <h2>По сайтам · ИИ-краулеры за неделю</h2>
 <div class="sites">
