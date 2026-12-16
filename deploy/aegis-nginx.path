@@ -1,0 +1,11 @@
+[Unit]
+Description=Aegis — правила ботов ждут применения в nginx
+Documentation=https://github.com/tsoyce/aegis
+
+[Path]
+# Агент кладёт заготовку и трогает этот файл; сам он в /etc не пишет.
+PathChanged=/var/lib/aegis/nginx/apply
+Unit=aegis-nginx.service
+
+[Install]
+WantedBy=paths.target

@@ -77,6 +77,24 @@ CREATE TABLE IF NOT EXISTS allow (
 	at INTEGER NOT NULL
 );
 
+-- v0.3: правила ботов по сайтам (site/bot могут быть «*»).
+CREATE TABLE IF NOT EXISTS bot_rules (
+	site TEXT NOT NULL,
+	bot TEXT NOT NULL,
+	action TEXT NOT NULL,
+	PRIMARY KEY (site, bot)
+);
+
+-- v0.3: журнал действий людей (панель, командная строка).
+CREATE TABLE IF NOT EXISTS audit (
+	at INTEGER NOT NULL,
+	who TEXT NOT NULL,
+	action TEXT NOT NULL,
+	target TEXT NOT NULL,
+	note TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS audit_at ON audit(at);
+
 CREATE TABLE IF NOT EXISTS known_logins (
 	user TEXT NOT NULL,
 	ip TEXT NOT NULL,
@@ -462,6 +480,100 @@ func (s *Store) Allows() ([][2]string, error) {
 		var c, n string
 		rows.Scan(&c, &n)
 		out = append(out, [2]string{c, n})
+	}
+	return out, rows.Err()
+}
+
+// AuditRow — запись журнала действий (v0.3).
+type AuditRow struct {
+	At                        time.Time
+	Who, Action, Target, Note string
+}
+
+func (s *Store) AddAudit(a AuditRow) error {
+	_, err := s.DB.Exec(`INSERT INTO audit(at,who,action,target,note) VALUES(?,?,?,?,?)`,
+		ms(a.At), clip(a.Who, 120), a.Action, clip(a.Target, 120), clip(a.Note, 500))
+	return err
+}
+
+func (s *Store) Audit(limit int) ([]AuditRow, error) {
+	rows, err := s.DB.Query(`SELECT at,who,action,target,note FROM audit ORDER BY at DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AuditRow
+	for rows.Next() {
+		var a AuditRow
+		var at int64
+		if err := rows.Scan(&at, &a.Who, &a.Action, &a.Target, &a.Note); err != nil {
+			return nil, err
+		}
+		a.At = fromMS(at)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// BotRule — правило бота (v0.3); действие allow|slow|block.
+type BotRule struct{ Site, Bot, Action string }
+
+func (s *Store) BotRules() ([]BotRule, error) {
+	rows, err := s.DB.Query(`SELECT site,bot,action FROM bot_rules ORDER BY site,bot`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BotRule
+	for rows.Next() {
+		var r BotRule
+		if err := rows.Scan(&r.Site, &r.Bot, &r.Action); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SetBotRules заменяет все правила разом: панель шлёт полный набор.
+func (s *Store) SetBotRules(rs []BotRule) error {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM bot_rules`); err != nil {
+		return err
+	}
+	for _, r := range rs {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO bot_rules(site,bot,action) VALUES(?,?,?)`, r.Site, r.Bot, r.Action); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// BotHits — запросы ботов по сайтам из свёрток (source «bot»: kind — имя
+// бота, bucket — сайт).
+type BotHit struct {
+	Site, Bot string
+	N         int
+}
+
+func (s *Store) BotHits(since time.Time) ([]BotHit, error) {
+	rows, err := s.DB.Query(`SELECT bucket,kind,SUM(n) AS c FROM rollups WHERE source='bot' AND hour>=?
+		GROUP BY bucket,kind ORDER BY c DESC`, since.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BotHit
+	for rows.Next() {
+		var h BotHit
+		if err := rows.Scan(&h.Site, &h.Bot, &h.N); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
 	}
 	return out, rows.Err()
 }

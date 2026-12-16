@@ -5,11 +5,12 @@
 // заготовку в data_dir/nginx и трогает файл apply. Юнит aegis-nginx.path
 // замечает это и запускает `aegis nginx-apply`.
 //
-// В nginx получается два файла:
-//   - http.conf (подключается из conf.d) — карты: какой бот, что с ним делать;
-//   - server.conf — две строки, которые надо подключить в каждый сайт:
-//     include /etc/nginx/aegis/server*.conf;
-//     Шаблон с * не ломает nginx, если Aegis удалён: файлов нет — нет и include.
+// В nginx один файл http.conf (подключается из conf.d): карты «какой бот —
+// что с ним делать» и limit_req на уровне http. Конфиги сайтов не трогаем:
+// их перезаписывает панель хостинга, а limit_req из http наследуют все
+// сайты, у которых нет своего limit_req (такие считаются «вне охвата»).
+// «Закрыть» — 1 запрос в минуту на бота и сайт, «замедлить» — 30 в минуту;
+// ответ сверх лимита — 429, честный сигнал краулеру сбавить ход.
 package nginx
 
 import (
@@ -28,8 +29,8 @@ import (
 // Действия с ботом.
 const (
 	Allow = "allow" // пускать
-	Slow  = "slow"  // не чаще 30 запросов в минуту с адреса
-	Block = "block" // 403
+	Slow  = "slow"  // не чаще 30 запросов в минуту на бота и сайт
+	Block = "block" // 1 запрос в минуту на бота и сайт, остальным 429
 )
 
 // Any — «любой» сайт или бот.
@@ -41,6 +42,8 @@ type Rule struct {
 	Bot    string `json:"bot"`
 	Action string `json:"action"`
 }
+
+var limitReqRe = regexp.MustCompile(`(?m)^[^#\n]*\blimit_req\s`)
 
 var siteRe = regexp.MustCompile(`^[a-z0-9.-]+$|^\*$`)
 var botRe = regexp.MustCompile(`^[A-Za-z0-9 ._-]+$|^\*$`)
@@ -63,10 +66,10 @@ func (r Rule) Validate() error {
 
 // Render собирает http.conf и server.conf. bots — имена ИИ-краулеров,
 // которых узнаём по User-Agent.
-func Render(rules []Rule, bots []string) (httpConf, serverConf string, err error) {
+func Render(rules []Rule, bots []string) (string, error) {
 	for _, r := range rules {
 		if err := r.Validate(); err != nil {
-			return "", "", err
+			return "", err
 		}
 	}
 	var b strings.Builder
@@ -116,23 +119,27 @@ func Render(rules []Rule, bots []string) (httpConf, serverConf string, err error
 		fmt.Fprintf(&b, "\t\"~*^%s\\|%s$\" %s;\n", host, bot, r.Action)
 	}
 	b.WriteString("}\n\n")
-	b.WriteString("map $aegis_bot_action $aegis_bot_deny {\n\tdefault 0;\n\tblock 1;\n}\n\n")
-	b.WriteString("map $aegis_bot_action $aegis_bot_slow {\n\tdefault \"\";\n\tslow $binary_remote_addr;\n}\n\n")
-	b.WriteString("limit_req_zone $aegis_bot_slow zone=aegis_bots:2m rate=30r/m;\n")
-
-	s := "# Aegis: подключается в каждый сайт строкой include /etc/nginx/aegis/server*.conf;\n" +
-		"if ($aegis_bot_deny) { return 403; }\n" +
-		"limit_req zone=aegis_bots burst=10 nodelay;\n" +
-		"limit_req_status 429;\n"
-	return b.String(), s, nil
+	// Ключ лимита — сайт и бот: краулеры ходят с сотен адресов, лимит
+	// по адресу их бы не остановил. Пустой ключ — лимит не действует.
+	b.WriteString("map $aegis_bot_action $aegis_bot_block {\n\tdefault \"\";\n\tblock \"$host|$aegis_bot\";\n}\n\n")
+	b.WriteString("map $aegis_bot_action $aegis_bot_slow {\n\tdefault \"\";\n\tslow \"$host|$aegis_bot\";\n}\n\n")
+	b.WriteString("limit_req_zone $aegis_bot_block zone=aegis_block:2m rate=1r/m;\n")
+	b.WriteString("limit_req_zone $aegis_bot_slow zone=aegis_slow:2m rate=30r/m;\n")
+	b.WriteString("limit_req zone=aegis_block;\n")
+	b.WriteString("limit_req zone=aegis_slow burst=10 nodelay;\n")
+	b.WriteString("limit_req_status 429;\n")
+	return b.String(), nil
 }
+
+// PathUnit — есть этот юнит, значит применение включено (aegis nginx-enable).
+const PathUnit = "/etc/systemd/system/aegis-nginx.path"
 
 // Paths — где что лежит.
 type Paths struct {
 	Stage   string // data_dir/nginx: заготовка от агента
 	Target  string // /etc/nginx/aegis
 	Include string // /etc/nginx/conf.d/aegis-bots.conf
-	Sites   string // шаблон конфигов сайтов для подсчёта охвата
+	Sites   string // шаблон конфигов сайтов: у кого свой limit_req — вне охвата
 }
 
 func DefaultPaths(dataDir string) Paths {
@@ -141,14 +148,12 @@ func DefaultPaths(dataDir string) Paths {
 }
 
 // Stage — агент кладёт заготовку и просит применить.
-func Stage(p Paths, httpConf, serverConf string) error {
+func Stage(p Paths, httpConf string) error {
 	if err := os.MkdirAll(p.Stage, 0o700); err != nil {
 		return err
 	}
-	for name, body := range map[string]string{"http.conf": httpConf, "server.conf": serverConf} {
-		if err := os.WriteFile(filepath.Join(p.Stage, name), []byte(body), 0o600); err != nil {
-			return err
-		}
+	if err := os.WriteFile(filepath.Join(p.Stage, "http.conf"), []byte(httpConf), 0o600); err != nil {
+		return err
 	}
 	return os.WriteFile(filepath.Join(p.Stage, "apply"), []byte(time.Now().Format(time.RFC3339Nano)), 0o600)
 }
@@ -159,7 +164,7 @@ type Result struct {
 	Error   string    `json:"error,omitempty"`
 	At      time.Time `json:"at"`
 	Sites   int       `json:"sites"`   // конфигов сайтов всего
-	Covered int       `json:"covered"` // из них подключили server*.conf
+	Covered int       `json:"covered"` // из них без своего limit_req — правила действуют
 }
 
 func ReadResult(p Paths) (Result, bool) {
@@ -190,7 +195,7 @@ func Apply(p Paths, run Runner) Result {
 		os.WriteFile(filepath.Join(p.Stage, "result.json"), b, 0o600)
 		return res
 	}
-	files := []string{"http.conf", "server.conf"}
+	files := []string{"http.conf"}
 	newData := map[string][]byte{}
 	for _, f := range files {
 		b, err := os.ReadFile(filepath.Join(p.Stage, f))
@@ -265,7 +270,8 @@ func Off(p Paths, run Runner) error {
 	return err
 }
 
-// coverage — сколько конфигов сайтов подключают server*.conf.
+// coverage — на скольких сайтах правила действуют: свой limit_req в
+// конфиге сайта отменяет наследование из http.
 func coverage(glob string) (total, covered int) {
 	fs, _ := filepath.Glob(glob)
 	for _, f := range fs {
@@ -274,7 +280,7 @@ func coverage(glob string) (total, covered int) {
 			continue
 		}
 		total++
-		if bytes.Contains(b, []byte("/etc/nginx/aegis/server")) {
+		if !limitReqRe.Match(b) {
 			covered++
 		}
 	}

@@ -33,6 +33,7 @@ type Engine struct {
 	Store    *store.Store
 	Verifier *bots.Verifier
 	Notify   *notify.Telegram
+	Hooks    *notify.Webhooks
 	Policy   ban.Policy
 	Now      func() time.Time
 
@@ -99,6 +100,14 @@ func New(cfg config.Config, st *store.Store, fw ban.Firewall) (*Engine, error) {
 	}
 	for _, k := range cfg.Telegram.QuietKeys {
 		e.quiet[k] = true
+	}
+	e.Hooks = &notify.Webhooks{}
+	for _, h := range cfg.Webhook {
+		hk := notify.Hook{URL: h.URL, Secret: h.Secret, Events: map[string]bool{}}
+		for _, ev := range h.Events {
+			hk.Events[ev] = true
+		}
+		e.Hooks.Hooks = append(e.Hooks.Hooks, hk)
 	}
 	// v0.3: режим, выбранный в панели или `aegis mode`, хранится в data_dir
 	// и важнее строки mode в конфиге (конфиг в /etc агенту не записать).
@@ -225,6 +234,7 @@ func (e *Engine) Run(ctx context.Context) {
 		go e.verifier(ctx)
 	}
 	go e.Notify.Run(ctx)
+	e.Hooks.Start(ctx)
 	flush := time.NewTicker(time.Second)
 	profiles := time.NewTicker(30 * time.Second)
 	hourly := time.NewTicker(time.Hour)
@@ -316,6 +326,10 @@ func (e *Engine) record(ev event.Event, b bots.Bot, st *score.State, sc int) {
 	}
 	h := ev.Time.Truncate(time.Hour)
 	e.roll[store.Rollup{Hour: h, Source: string(ev.Source), Kind: string(ev.Kind), Bucket: bucket}]++
+	// v0.3: боты по сайтам — для экрана «Боты» и правил nginx.
+	if ev.Source == event.SourceWeb && b.Kind != bots.Human && b.Name != "" {
+		e.roll[store.Rollup{Hour: h, Source: "bot", Kind: b.Name, Bucket: ev.Site}]++
+	}
 
 	// Сырьё ботов (поисковики, ИИ, превью) не пишем: их считают свёртки.
 	if !e.Cfg.Store.RawBots && sc == 0 && (b.Kind == bots.Search || b.Kind == bots.AI || b.Kind == bots.Preview) {
@@ -333,6 +347,9 @@ func (e *Engine) login(ev event.Event, own bool) {
 		return
 	}
 	isNew := e.Store.Login(ev.User, ev.IP.String(), ev.Time)
+	if isNew {
+		e.hook("ssh_login", map[string]any{"user": ev.User, "ip": ev.IP.String(), "method": ev.Method, "key": ev.Key, "own": own})
+	}
 	if ev.User != "root" && !(ev.Method == "password") {
 		return
 	}
@@ -385,6 +402,7 @@ func (e *Engine) decide(st *score.State, now time.Time, sc float64) {
 		verb = "бан"
 	}
 	e.Notify.Digest(fmt.Sprintf("%s %s на %s: %s", verb, ip, human(ttl), first(parts)))
+	e.hook("ban", map[string]any{"ip": ip.String(), "ttl_s": int(ttl.Seconds()), "score": int(sc + 0.5), "reason": reason, "applied": applied})
 	e.crowdAdd(ip, now)
 }
 
@@ -454,6 +472,7 @@ func (e *Engine) decideNet(p netip.Prefix, now time.Time, reason string) {
 		verb = "бан"
 	}
 	e.Notify.Digest(fmt.Sprintf("%s подсети %s на %s: %s", verb, p, human(ttl), reason))
+	e.hook("ban_net", map[string]any{"net": p.String(), "ttl_s": int(ttl.Seconds()), "reason": reason, "applied": applied})
 }
 
 func first(xs []string) string {
@@ -743,6 +762,26 @@ func Panic(cfg config.Config, fw ban.Firewall) error {
 }
 
 // Resume снимает паузу и заново ставит таблицу и баны.
+// hook — событие во вебхуки, если они настроены.
+func (e *Engine) hook(typ string, data map[string]any) {
+	if e.Hooks != nil {
+		e.Hooks.Send(typ, data)
+	}
+}
+
+// Audit — v0.3: что сделал человек (панель, командная строка). Журнал
+// действий не чистится по сроку событий: он маленький и нужен для разбора.
+func (e *Engine) Audit(who, action, target, note string) {
+	if who == "" {
+		who = "?"
+	}
+	log.Printf("действие: %s — %s %s: %s", who, action, target, note)
+	if err := e.Store.AddAudit(store.AuditRow{At: time.Now(), Who: who, Action: action, Target: target, Note: note}); err != nil {
+		log.Printf("журнал действий: %v", err)
+	}
+	e.hook("audit", map[string]any{"who": who, "action": action, "target": target, "note": note})
+}
+
 func (e *Engine) Resume() error {
 	os.Remove(e.PanicFile())
 	return e.Setup()

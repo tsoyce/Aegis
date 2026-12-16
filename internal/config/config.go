@@ -4,6 +4,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -104,6 +105,13 @@ type Config struct {
 		// Сводка банов не чаще раза в N минут; входы root — сразу.
 		Every Duration `toml:"every"`
 	} `toml:"telegram"`
+
+	// v0.3: вебхуки — события JSON-ом на свои адреса, с подписью HMAC.
+	Webhook []struct {
+		URL    string   `toml:"url"`
+		Secret string   `toml:"secret"`
+		Events []string `toml:"events"` // ban, ban_net, audit, ssh_login; пусто — все
+	} `toml:"webhook"`
 }
 
 // Default — значения, с которыми агент работает без конфига.
@@ -166,6 +174,11 @@ func (c Config) Validate() error {
 	for _, a := range c.API.Sites {
 		if a.Name == "" || len(a.Token) < 24 {
 			return fmt.Errorf("api.sites: у сайта нужно имя и токен не короче 24 символов")
+		}
+	}
+	for _, h := range c.Webhook {
+		if !strings.HasPrefix(h.URL, "https://") && !strings.HasPrefix(h.URL, "http://127.0.0.1") && !strings.HasPrefix(h.URL, "http://localhost") {
+			return fmt.Errorf("webhook: адрес %q — нужен https:// (http только на петле)", h.URL)
 		}
 	}
 	if len(c.Ban.Steps) == 0 {

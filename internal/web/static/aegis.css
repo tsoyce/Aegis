@@ -116,3 +116,10 @@ select,input{font:inherit;color:var(--ink);background:var(--card);border:1px sol
 .confirm label{display:flex;gap:8px;align-items:center;min-height:44px}
 .confirm input[type=checkbox]{min-height:0;width:20px;height:20px}
 .btn.sm{min-height:36px;padding:4px 12px;font-size:14px}
+
+/* v0.3: экран «Боты» */
+.botstate p{margin:8px 0}
+.bots .sites{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:16px}
+.bots .li select{min-height:36px;padding:4px 8px}
+.bots .li.sub{padding-left:12px;font-size:13px}
+.bots .actions{position:sticky;bottom:0;padding:16px 0;background:linear-gradient(transparent,var(--bg) 40%)}

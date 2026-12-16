@@ -19,13 +19,12 @@ func TestLiveNginx(t *testing.T) {
 	dir := t.TempDir()
 	os.Chmod(filepath.Dir(dir), 0o755) // рабочий процесс nginx читает файл не от root
 	os.Chmod(dir, 0o755)
-	h, s, _ := Render([]Rule{{Any, "meta-externalagent", Block}, {"slow.example", Any, Slow}}, bots)
+	h, _ := Render([]Rule{{Any, "meta-externalagent", Block}, {"slow.example", Any, Slow}}, bots)
 	os.WriteFile(filepath.Join(dir, "http.conf"), []byte(h), 0o644)
-	os.WriteFile(filepath.Join(dir, "server.conf"), []byte(s), 0o644)
 	conf := fmt.Sprintf(`pid %[1]s/nginx.pid; error_log %[1]s/e.log; daemon on; events {}
 http { access_log off; client_body_temp_path %[1]s; proxy_temp_path %[1]s; fastcgi_temp_path %[1]s; uwsgi_temp_path %[1]s; scgi_temp_path %[1]s;
 include %[1]s/http.conf;
-server { listen 127.0.0.1:18998; server_name example.com slow.example; include %[1]s/server*.conf; root %[1]s; location / { try_files /index.html =404; } } }`, dir)
+server { listen 127.0.0.1:18998; server_name example.com slow.example; root %[1]s; location / { try_files /index.html =404; } } }`, dir)
 	os.WriteFile(filepath.Join(dir, "index.html"), []byte("ok"), 0o644)
 	os.WriteFile(filepath.Join(dir, "nginx.conf"), []byte(conf), 0o644)
 	if out, err := exec.Command("nginx", "-p", dir, "-c", filepath.Join(dir, "nginx.conf")).CombinedOutput(); err != nil {
@@ -48,8 +47,11 @@ server { listen 127.0.0.1:18998; server_name example.com slow.example; include %
 		resp.Body.Close()
 		return resp.StatusCode
 	}
-	if c := get("example.com", "meta-externalagent/1.1"); c != 403 {
-		t.Errorf("Meta: %d", c)
+	if c := get("example.com", "meta-externalagent/1.1"); c != 200 {
+		t.Errorf("Meta, первый запрос: %d", c)
+	}
+	if c := get("example.com", "meta-externalagent/1.1"); c != 429 {
+		t.Errorf("Meta, второй запрос: %d", c)
 	}
 	if c := get("www.example.com", "Mozilla/5.0 Safari"); c != 200 {
 		t.Errorf("человек: %d", c)

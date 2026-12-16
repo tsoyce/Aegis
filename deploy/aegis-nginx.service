@@ -1,0 +1,8 @@
+[Unit]
+Description=Aegis — применить правила ботов в nginx (nginx -t, откат при ошибке)
+Documentation=https://github.com/tsoyce/aegis
+
+[Service]
+Type=oneshot
+# Без песочницы агента: пишет в /etc/nginx и перезагружает nginx.
+ExecStart=/usr/local/bin/aegis nginx-apply -c /etc/aegis/aegis.toml

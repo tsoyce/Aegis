@@ -27,6 +27,7 @@ import (
 	"github.com/tsoyce/aegis/internal/ban"
 	"github.com/tsoyce/aegis/internal/config"
 	"github.com/tsoyce/aegis/internal/engine"
+	"github.com/tsoyce/aegis/internal/nginx"
 	"github.com/tsoyce/aegis/internal/report"
 	"github.com/tsoyce/aegis/internal/sensor"
 	"github.com/tsoyce/aegis/internal/store"
@@ -49,6 +50,9 @@ const usage = `aegis — сторож сервера
   aegis resume              снять паузу
   aegis mode observe|enforce переключить режим (запоминается)
   aegis check               проверить конфиг
+  aegis nginx-enable        разрешить панели применять правила ботов в nginx
+  aegis nginx-off           убрать правила ботов из nginx и выключить применение
+  aegis nginx-apply         применить заготовку (запускает юнит aegis-nginx)
   aegis install             установить (systemd, режим наблюдения)
   aegis uninstall [-purge]  удалить и вернуть сервер как было
   aegis version
@@ -142,6 +146,17 @@ func main() {
 			}
 			fmt.Printf("  %s → %s\n", f, w.SiteOf(f))
 		}
+	case "nginx-apply":
+		c := load()
+		r := nginx.Apply(nginx.DefaultPaths(c.DataDir), nginx.RunNginx)
+		if !r.OK {
+			log.Fatalf("правила ботов не применены: %s", r.Error)
+		}
+		fmt.Printf("Правила ботов применены: действуют на %d из %d сайтов.\n", r.Covered, r.Sites)
+	case "nginx-enable":
+		nginxEnable(load())
+	case "nginx-off":
+		nginxOff(load())
 	case "install":
 		install(*cfgPath)
 	case "uninstall":
@@ -262,9 +277,49 @@ func call(method, path string, body any) {
 }
 
 const (
-	binPath  = "/usr/local/bin/aegis"
-	unitPath = "/etc/systemd/system/aegis.service"
+	binPath       = "/usr/local/bin/aegis"
+	unitPath      = "/etc/systemd/system/aegis.service"
+	nginxPathUnit = nginx.PathUnit
+	nginxSvcUnit  = "/etc/systemd/system/aegis-nginx.service"
 )
+
+// nginxEnable — v0.3: разрешить панели применять правила ботов в nginx.
+// Отдельный шаг, а не часть install: это правка общего конфига веб-сервера.
+func nginxEnable(c config.Config) {
+	if os.Geteuid() != 0 {
+		log.Fatal("нужен root")
+	}
+	if _, err := exec.LookPath("nginx"); err != nil {
+		log.Fatal("nginx не найден")
+	}
+	if out, err := nginx.RunNginx("-t"); err != nil {
+		log.Fatalf("nginx -t не проходит ещё до Aegis — сначала починить:\n%s", out)
+	}
+	p := nginx.DefaultPaths(c.DataDir)
+	must(os.MkdirAll(p.Stage, 0o700), "каталог заготовки")
+	must(os.WriteFile(nginxSvcUnit, deploy.NginxUnit, 0o644), "юнит")
+	must(os.WriteFile(nginxPathUnit, deploy.NginxPath, 0o644), "юнит")
+	must(sh("systemctl", "daemon-reload"), "systemctl daemon-reload")
+	must(sh("systemctl", "enable", "--now", "aegis-nginx.path"), "запуск")
+	fmt.Println("Готово: правила ботов из панели (раздел «Боты») теперь применяются в nginx.")
+	fmt.Println("Каждое применение проходит nginx -t, при ошибке прежние правила возвращаются.")
+	fmt.Println("Выключить и убрать всё из nginx: aegis nginx-off")
+}
+
+// nginxOff убирает правила ботов из nginx и отключает применение.
+func nginxOff(c config.Config) {
+	if os.Geteuid() != 0 {
+		log.Fatal("нужен root")
+	}
+	sh("systemctl", "disable", "--now", "aegis-nginx.path")
+	os.Remove(nginxPathUnit)
+	os.Remove(nginxSvcUnit)
+	sh("systemctl", "daemon-reload")
+	if err := nginx.Off(nginx.DefaultPaths(c.DataDir), nginx.RunNginx); err != nil {
+		log.Fatalf("nginx: %v", err)
+	}
+	fmt.Println("Правила ботов убраны из nginx, применение выключено. Сохранённые правила остались в панели.")
+}
 
 func must(err error, what string) {
 	if err != nil {
@@ -330,6 +385,10 @@ func uninstall(cfgPath string, purge bool) {
 		log.Fatal("нужен root")
 	}
 	sh("systemctl", "disable", "--now", "aegis")
+	if _, err := os.Stat(nginxPathUnit); err == nil {
+		c, _ := config.Load(cfgPath)
+		nginxOff(c)
+	}
 	if err := ban.NewNFT().Teardown(); err != nil {
 		log.Printf("nft: %v", err)
 	}

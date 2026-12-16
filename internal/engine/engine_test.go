@@ -166,9 +166,14 @@ func TestPanicStopsBans(t *testing.T) {
 
 func TestBotsNotStoredRaw(t *testing.T) {
 	e, _, st := newEngine(t, "observe")
-	e.Handle(event.Event{Time: t0, Source: event.SourceWeb, Kind: event.WebHit, IP: netip.MustParseAddr("203.0.113.7"), Path: "/", Status: 200, UA: "meta-externalagent/1.1"})
-	e.Handle(event.Event{Time: t0, Source: event.SourceWeb, Kind: event.WebHit, IP: netip.MustParseAddr("203.0.113.8"), Path: "/", Status: 200, UA: "Mozilla/5.0 Safari"})
+	e.Handle(event.Event{Time: t0, Source: event.SourceWeb, Kind: event.WebHit, IP: netip.MustParseAddr("203.0.113.7"), Path: "/", Status: 200, UA: "meta-externalagent/1.1", Site: "example.com"})
+	e.Handle(event.Event{Time: t0, Source: event.SourceWeb, Kind: event.WebHit, IP: netip.MustParseAddr("203.0.113.8"), Path: "/", Status: 200, UA: "Mozilla/5.0 Safari", Site: "example.com"})
 	e.flush()
+	// v0.3: боты по сайтам — для экрана «Боты»; люди туда не попадают.
+	hits, _ := st.BotHits(t0.Add(-time.Hour))
+	if len(hits) != 1 || hits[0] != (store.BotHit{Site: "example.com", Bot: "meta-externalagent", N: 1}) {
+		t.Fatalf("боты по сайтам: %+v", hits)
+	}
 	rows, _, _ := st.Recent(store.Filter{})
 	if len(rows) != 1 || rows[0].IP != "203.0.113.8" {
 		t.Fatalf("сырьё: %+v", rows)

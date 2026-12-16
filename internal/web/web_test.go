@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -173,3 +175,75 @@ func (nopFW) Unban(netip.Addr) error                   { return nil }
 func (nopFW) BanNet(netip.Prefix, time.Duration) error { return nil }
 func (nopFW) UnbanNet(netip.Prefix) error              { return nil }
 func (nopFW) Teardown() error                          { return nil }
+
+// v0.3: экран «Боты» — правила сохраняются целиком, опасное правило не
+// проходит, заготовка для nginx появляется только при включённом применении.
+func TestBotsRules(t *testing.T) {
+	s, e := setup(t)
+	e.Store.Batch(nil, map[store.Rollup]int{
+		{Hour: time.Now().Truncate(time.Hour), Source: "bot", Kind: "meta-externalagent", Bucket: "example.com"}: 900,
+		{Hour: time.Now().Truncate(time.Hour), Source: "bot", Kind: "curl", Bucket: "example.com"}:               5,
+	})
+	unit := filepath.Join(t.TempDir(), "aegis-nginx.path")
+	old := NginxUnit
+	NginxUnit = unit
+	t.Cleanup(func() { NginxUnit = old })
+
+	h := s.Panel()
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "/login", strings.NewReader("password=secret"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.ServeHTTP(w, r)
+	c := w.Result().Cookies()[0]
+	csrf := s.sign("c|" + c.Value)[:32]
+	get := func() string {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("GET", "/bots", nil)
+		r.AddCookie(c)
+		h.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("/bots: %d %s", w.Code, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	post := func(body string) {
+		r := httptest.NewRequest("POST", "/bots", strings.NewReader(body+"&csrf="+csrf))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.AddCookie(c)
+		h.ServeHTTP(httptest.NewRecorder(), r)
+	}
+	page := get()
+	if !strings.Contains(page, "example.com") || !strings.Contains(page, "meta-externalagent") || strings.Contains(page, ">curl<") {
+		t.Fatalf("на экране нет ИИ-краулера по сайту или лишний бот:\n%s", page)
+	}
+	if !strings.Contains(page, "aegis nginx-enable") {
+		t.Fatal("не сказано, что применение выключено")
+	}
+	stage := filepath.Join(e.Cfg.DataDir, "nginx", "http.conf")
+
+	post("a%7C*%7Cmeta-externalagent=block&a%7Cexample.com%7CGPTBot=allow&a%7Cexample.com%7C*=")
+	if rs, _ := e.Store.BotRules(); len(rs) != 2 {
+		t.Fatalf("сохранено: %+v", rs)
+	}
+	if _, err := os.Stat(stage); err == nil {
+		t.Fatal("заготовка для nginx без aegis nginx-enable")
+	}
+
+	post("a%7Cx.com%3B+%7D%7C*=block") // инъекция в имени сайта
+	if rs, _ := e.Store.BotRules(); len(rs) != 2 {
+		t.Fatalf("опасное правило изменило набор: %+v", rs)
+	}
+
+	os.WriteFile(unit, nil, 0o644)
+	post("a%7C*%7Cmeta-externalagent=block")
+	b, err := os.ReadFile(stage)
+	if err != nil || !strings.Contains(string(b), "meta-externalagent$\" block") {
+		t.Fatalf("заготовка: %v\n%s", err, b)
+	}
+	if rs, _ := e.Store.BotRules(); len(rs) != 1 {
+		t.Fatalf("набор не заменён целиком: %+v", rs)
+	}
+	if a, _ := e.Store.Audit(10); len(a) != 2 || a[0].Action != "bots" || a[0].Who != "password" {
+		t.Fatalf("журнал действий: %+v", a)
+	}
+}

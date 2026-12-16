@@ -14,12 +14,12 @@ import (
 	"fmt"
 	"html/template"
 	"io/fs"
-	"log"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +28,7 @@ import (
 	"github.com/tsoyce/aegis/internal/bots"
 	"github.com/tsoyce/aegis/internal/engine"
 	"github.com/tsoyce/aegis/internal/event"
+	"github.com/tsoyce/aegis/internal/nginx"
 	"github.com/tsoyce/aegis/internal/score"
 	"github.com/tsoyce/aegis/internal/sso"
 	"github.com/tsoyce/aegis/internal/store"
@@ -91,6 +92,7 @@ func New(e *engine.Engine) (*Server, error) {
 		"levelname": levelName,
 		"dur":       func(d time.Duration) string { return engineHuman(d) },
 		"isnet":     func(s string) bool { return strings.Contains(s, "/") },
+		"pair":      func(k, v string) map[string]string { return map[string]string{"K": k, "V": v} },
 	}
 	pages, _ := fs.Glob(tmplFS, "tmpl/*.html")
 	for _, p := range pages {
@@ -127,6 +129,8 @@ func (s *Server) Panel() http.Handler {
 	m.HandleFunc("GET /bans", s.auth(s.bans))
 	m.HandleFunc("POST /bans/lift", s.auth(s.csrf(s.liftBan)))
 	m.HandleFunc("GET /ssh", s.auth(s.ssh))
+	m.HandleFunc("GET /bots", s.auth(s.botsPage))
+	m.HandleFunc("POST /bots", s.auth(s.csrf(s.botsSave)))
 	m.HandleFunc("GET /mode", s.auth(s.modePage))
 	m.HandleFunc("POST /mode", s.auth(s.csrf(s.modeSet)))
 	// API сайтов
@@ -578,6 +582,7 @@ func (s *Server) ipAction(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		msg = err.Error()
 	}
+	s.E.Audit(s.session(r).Sub, r.FormValue("do"), ip.String(), msg)
 	http.Redirect(w, r, "/ip/"+ip.String()+"?m="+urlq(msg), http.StatusSeeOther)
 }
 
@@ -594,6 +599,7 @@ func (s *Server) liftBan(w http.ResponseWriter, r *http.Request) {
 	if err := s.E.Lift(t); err != nil {
 		msg = err.Error()
 	}
+	s.E.Audit(s.session(r).Sub, "unban", t, msg)
 	http.Redirect(w, r, "/bans?m="+urlq(msg), http.StatusSeeOther)
 }
 
@@ -611,6 +617,133 @@ func (s *Server) ssh(w http.ResponseWriter, r *http.Request) {
 	fails, ips := s.S.Count("ssh", "ssh_fail", day)
 	s.render(w, r, "ssh", map[string]any{"Title": "SSH", "Top": top, "Users": users, "Accepted": acc,
 		"Fails": fails, "IPs": ips, "Hourly": s.S.Hourly("ssh", "ssh_fail", time.Now(), 24)})
+}
+
+// v0.3: экран «Боты» — ИИ-краулеры по сайтам и правила для nginx.
+
+type botLine struct {
+	Name, Action string
+	N            int
+}
+
+type botSite struct {
+	Site, Action string
+	N            int
+	Bots         []botLine
+}
+
+// NginxUnit — путь юнита применения; подменяется в тестах.
+var NginxUnit = nginx.PathUnit
+
+func (s *Server) botsPage(w http.ResponseWriter, r *http.Request) {
+	ai := map[string]bool{}
+	for _, n := range bots.AINames() {
+		ai[n] = true
+	}
+	rules, _ := s.S.BotRules()
+	act := map[[2]string]string{}
+	for _, ru := range rules {
+		act[[2]string{ru.Site, ru.Bot}] = ru.Action
+	}
+	hits, _ := s.S.BotHits(time.Now().Add(-7 * 24 * time.Hour))
+	total := map[string]int{}
+	sites := map[string]*botSite{}
+	site := func(name string) *botSite {
+		if sites[name] == nil {
+			sites[name] = &botSite{Site: name, Action: act[[2]string{name, nginx.Any}]}
+		}
+		return sites[name]
+	}
+	for _, h := range hits {
+		if !ai[h.Bot] || h.Site == "" {
+			continue
+		}
+		total[h.Bot] += h.N
+		st := site(h.Site)
+		st.N += h.N
+		st.Bots = append(st.Bots, botLine{Name: h.Bot, N: h.N, Action: act[[2]string{h.Site, h.Bot}]})
+	}
+	// Правила для сайтов и ботов без трафика за неделю тоже показываем:
+	// форма сохраняет весь набор разом, иначе они бы потерялись.
+	for _, ru := range rules {
+		if ru.Site == nginx.Any {
+			continue
+		}
+		st := site(ru.Site)
+		if ru.Bot == nginx.Any {
+			continue
+		}
+		found := false
+		for _, b := range st.Bots {
+			found = found || b.Name == ru.Bot
+		}
+		if !found {
+			st.Bots = append(st.Bots, botLine{Name: ru.Bot, Action: ru.Action})
+		}
+	}
+	for _, ru := range rules {
+		if ru.Site == nginx.Any && ru.Bot != nginx.Any {
+			if _, ok := total[ru.Bot]; !ok {
+				total[ru.Bot] = 0
+			}
+		}
+	}
+	var global []botLine
+	for n, c := range total {
+		global = append(global, botLine{Name: n, N: c, Action: act[[2]string{nginx.Any, n}]})
+	}
+	sort.Slice(global, func(i, j int) bool {
+		return global[i].N > global[j].N || global[i].N == global[j].N && global[i].Name < global[j].Name
+	})
+	var list []botSite
+	for _, st := range sites {
+		sort.Slice(st.Bots, func(i, j int) bool { return st.Bots[i].N > st.Bots[j].N })
+		list = append(list, *st)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].N > list[j].N || list[i].N == list[j].N && list[i].Site < list[j].Site
+	})
+
+	res, applied := nginx.ReadResult(nginx.DefaultPaths(s.E.Cfg.DataDir))
+	_, err := os.Stat(NginxUnit)
+	s.render(w, r, "bots", map[string]any{"Title": "Боты", "All": act[[2]string{nginx.Any, nginx.Any}],
+		"Global": global, "Sites": list, "Enabled": err == nil, "Result": res, "Applied": applied,
+		"Msg": r.URL.Query().Get("m")})
+}
+
+func (s *Server) botsSave(w http.ResponseWriter, r *http.Request) {
+	r.ParseForm()
+	var rules []nginx.Rule
+	var stored []store.BotRule
+	for k, v := range r.PostForm {
+		f := strings.Split(k, "|")
+		if len(f) != 3 || f[0] != "a" || len(v) == 0 || v[0] == "" {
+			continue
+		}
+		ru := nginx.Rule{Site: strings.ToLower(f[1]), Bot: f[2], Action: v[0]}
+		if err := ru.Validate(); err != nil {
+			http.Redirect(w, r, "/bots?m="+urlq(err.Error()), http.StatusSeeOther)
+			return
+		}
+		rules = append(rules, ru)
+		stored = append(stored, store.BotRule{Site: ru.Site, Bot: ru.Bot, Action: ru.Action})
+	}
+	conf, err := nginx.Render(rules, bots.AINames())
+	if err == nil {
+		err = s.S.SetBotRules(stored)
+	}
+	msg := fmt.Sprintf("Сохранено правил: %d.", len(rules))
+	if err != nil {
+		msg = err.Error()
+	} else if _, e := os.Stat(NginxUnit); e != nil {
+		msg += " В nginx пока не применяются: на сервере один раз aegis nginx-enable."
+	} else if e := nginx.Stage(nginx.DefaultPaths(s.E.Cfg.DataDir), conf); e != nil {
+		msg = "заготовка для nginx: " + e.Error()
+	} else {
+		msg += " Применяю в nginx (с проверкой nginx -t), итог — ниже через пару секунд."
+	}
+	s.E.Audit(s.session(r).Sub, "bots", "", msg)
+	http.Redirect(w, r, "/bots?m="+urlq(msg), http.StatusSeeOther)
 }
 
 // viewer — адрес того, кто смотрит панель. За своим nginx — X-Real-IP
@@ -692,16 +825,17 @@ func (s *Server) modeSet(w http.ResponseWriter, r *http.Request) {
 		}
 		msg = "Пауза снята"
 	}
+	if do := r.FormValue("do"); do != "" {
+		s.E.Audit(s.session(r).Sub, "mode", do, msg+" (адрес "+viewer(r).String()+")")
+	}
 	http.Redirect(w, r, "/mode?m="+urlq(msg), http.StatusSeeOther)
 }
 
 func (s *Server) modeLog(r *http.Request, mode string) {
-	who := s.session(r).Sub
 	txt := "Aegis: режим «наблюдение» — баны выключены"
 	if mode == "enforce" {
 		txt = "Aegis: режим «баны» включён"
 	}
-	log.Printf("режим → %s (кто: %s, адрес: %s)", mode, who, viewer(r))
 	s.E.Notify.Now(fmt.Sprintf("%s (адрес %s)", txt, viewer(r)))
 }
 
@@ -717,7 +851,7 @@ func (s *Server) apiMode(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	log.Printf("режим → %s (из командной строки)", q.Mode)
+	s.E.Audit("cli", "mode", q.Mode, "из командной строки")
 	writeJSON(w, 200, map[string]any{"mode": s.E.Mode(), "enforcing": s.E.Enforcing()})
 }
 
@@ -789,6 +923,7 @@ func (s *Server) apiBan(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 409, map[string]string{"error": err.Error()})
 			return
 		}
+		s.E.Audit("cli", "ban", p.Masked().String(), q.Note)
 		writeJSON(w, 200, map[string]any{"net": p.Masked().String(), "applied": applied})
 		return
 	}
@@ -803,6 +938,7 @@ func (s *Server) apiBan(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 409, map[string]string{"error": err.Error()})
 		return
 	}
+	s.E.Audit("cli", "ban", ip.String(), q.Note)
 	writeJSON(w, 200, map[string]any{"ip": ip.String(), "applied": applied})
 }
 
@@ -816,6 +952,7 @@ func (s *Server) apiUnban(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
+	s.E.Audit("cli", "unban", q.IP, "")
 	writeJSON(w, 200, map[string]any{"target": q.IP, "unbanned": true})
 }
 
@@ -829,6 +966,7 @@ func (s *Server) apiAllow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
+	s.E.Audit("cli", "allow", q.IP, q.Note)
 	writeJSON(w, 200, map[string]any{"allowed": q.IP})
 }
 
@@ -837,6 +975,7 @@ func (s *Server) apiResume(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
+	s.E.Audit("cli", "resume", "", "")
 	writeJSON(w, 200, map[string]any{"resumed": true, "enforcing": s.E.Enforcing()})
 }
 
