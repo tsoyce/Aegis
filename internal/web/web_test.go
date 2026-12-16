@@ -122,3 +122,52 @@ func TestSiteAPI(t *testing.T) {
 		t.Fatalf("владелец: %s", w.Body)
 	}
 }
+
+func TestModeSwitchNeedsOwnAddress(t *testing.T) {
+	s, e := setup(t)
+	e.Banner.FW = nopFW{}
+	h := s.Panel()
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "/login", strings.NewReader("password=secret"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.ServeHTTP(w, r)
+	c := w.Result().Cookies()[0]
+	csrf := s.sign("c|" + c.Value)[:32]
+	post := func(remote, realIP, body string) {
+		r := httptest.NewRequest("POST", "/mode", strings.NewReader(body+"&csrf="+csrf))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.RemoteAddr = remote
+		if realIP != "" {
+			r.Header.Set("X-Real-IP", realIP)
+		}
+		r.AddCookie(c)
+		h.ServeHTTP(httptest.NewRecorder(), r)
+	}
+	post("127.0.0.1:5000", "192.0.2.77", "do=enforce&confirm=on") // чужой адрес за nginx
+	if e.Mode() != "observe" {
+		t.Fatal("баны включены с адреса вне белого списка")
+	}
+	post("127.0.0.1:5000", "198.51.100.7", "do=enforce") // без галочки
+	if e.Mode() != "observe" {
+		t.Fatal("баны включены без подтверждения")
+	}
+	post("192.0.2.77:5000", "198.51.100.7", "do=enforce&confirm=on") // X-Real-IP не с петли не верим
+	if e.Mode() != "observe" {
+		t.Fatal("поверили подделанному X-Real-IP")
+	}
+	post("127.0.0.1:5000", "198.51.100.7", "do=enforce&confirm=on")
+	if e.Mode() != "enforce" {
+		t.Fatal("свой адрес с подтверждением не включил баны")
+	}
+	post("127.0.0.1:5000", "192.0.2.77", "do=observe")
+	if e.Mode() != "observe" {
+		t.Fatal("выключение не сработало")
+	}
+}
+
+type nopFW struct{}
+
+func (nopFW) Setup([]netip.Prefix) error          { return nil }
+func (nopFW) Ban(netip.Addr, time.Duration) error { return nil }
+func (nopFW) Unban(netip.Addr) error              { return nil }
+func (nopFW) Teardown() error                     { return nil }

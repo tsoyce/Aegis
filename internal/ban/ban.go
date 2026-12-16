@@ -54,7 +54,7 @@ var ErrAllowed = errors.New("адрес в белом списке, бан за�
 
 // Banner решает, ставить ли бан на самом деле.
 type Banner struct {
-	Enforce bool        // false — режим наблюдения: баны только записываются
+	Enforce func() bool // false — режим наблюдения: баны только записываются
 	FW      Firewall    // nil — без фаервола
 	Allow   *allow.List // последний рубеж: белый список
 	Paused  func() bool // true после `aegis panic`
@@ -65,7 +65,7 @@ func (b *Banner) Ban(ip netip.Addr, ttl time.Duration) (applied bool, err error)
 	if ok, why := b.Allow.Allowed(ip); ok {
 		return false, fmt.Errorf("%w (%s)", ErrAllowed, why)
 	}
-	if !b.Enforce || b.FW == nil || (b.Paused != nil && b.Paused()) {
+	if b.Enforce == nil || !b.Enforce() || b.FW == nil || (b.Paused != nil && b.Paused()) {
 		return false, nil
 	}
 	if err := b.FW.Ban(ip, ttl); err != nil {

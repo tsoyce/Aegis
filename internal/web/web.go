@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"html/template"
 	"io/fs"
+	"log"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -87,6 +89,7 @@ func New(e *engine.Engine) (*Server, error) {
 		"left":      func(t time.Time) string { return left(time.Until(t)) },
 		"deg":       func(v int) int { return v * 360 / 100 },
 		"levelname": levelName,
+		"dur":       func(d time.Duration) string { return engineHuman(d) },
 	}
 	pages, _ := fs.Glob(tmplFS, "tmpl/*.html")
 	for _, p := range pages {
@@ -122,6 +125,8 @@ func (s *Server) Panel() http.Handler {
 	m.HandleFunc("POST /ip/{ip}", s.auth(s.csrf(s.ipAction)))
 	m.HandleFunc("GET /bans", s.auth(s.bans))
 	m.HandleFunc("GET /ssh", s.auth(s.ssh))
+	m.HandleFunc("GET /mode", s.auth(s.modePage))
+	m.HandleFunc("POST /mode", s.auth(s.csrf(s.modeSet)))
 	// API сайтов
 	m.HandleFunc("POST /v1/events", s.site(s.apiEvents))
 	m.HandleFunc("POST /v1/check", s.site(s.apiCheck))
@@ -137,6 +142,7 @@ func (s *Server) Control() http.Handler {
 	m.HandleFunc("POST /api/unban", s.apiUnban)
 	m.HandleFunc("POST /api/allow", s.apiAllow)
 	m.HandleFunc("POST /api/resume", s.apiResume)
+	m.HandleFunc("POST /api/mode", s.apiMode)
 	m.HandleFunc("GET /v1/ip/{ip}", s.apiIP)
 	m.HandleFunc("POST /v1/check", s.apiCheck)
 	return m
@@ -384,7 +390,7 @@ func (s *Server) ssoBackchannel(w http.ResponseWriter, r *http.Request) {
 func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, data map[string]any) {
 	data["Page"] = name
 	data["Version"] = Version
-	data["Observe"] = !s.E.Cfg.Enforce()
+	data["Observe"] = !s.E.Enforcing() && !s.E.Paused()
 	data["Paused"] = s.E.Paused()
 	if ss := s.session(r); ss.Sub != "" {
 		data["CSRF"] = s.csrfToken(r)
@@ -596,6 +602,114 @@ func (s *Server) ssh(w http.ResponseWriter, r *http.Request) {
 		"Fails": fails, "IPs": ips, "Hourly": s.S.Hourly("ssh", "ssh_fail", time.Now(), 24)})
 }
 
+// viewer — адрес того, кто смотрит панель. За своим nginx — X-Real-IP
+// (верим заголовку только с петли), через SSH-туннель — петля.
+func viewer(r *http.Request) netip.Addr {
+	host := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	a, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}
+	}
+	a = a.Unmap()
+	if a.IsLoopback() {
+		if x, err := netip.ParseAddr(strings.TrimSpace(r.Header.Get("X-Real-IP"))); err == nil {
+			return x.Unmap()
+		}
+	}
+	return a
+}
+
+func (s *Server) modePage(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	ip := viewer(r)
+	own, why := s.E.Allow.Allowed(ip)
+	active, _ := s.S.Bans(now, true, 100000)
+	would := 0
+	for _, b := range active {
+		if !b.Applied {
+			would++
+		}
+	}
+	day, _ := s.S.Bans(now.Add(-24*time.Hour), false, 100000)
+	dayN := 0
+	for _, b := range day {
+		if b.At.After(now.Add(-24 * time.Hour)) {
+			dayN++
+		}
+	}
+	s.render(w, r, "mode", map[string]any{"Title": "Режим", "Mode": s.E.Mode(), "Enforcing": s.E.Enforcing(),
+		"Viewer": ip.String(), "Own": own, "Why": why, "Would": would, "Day": dayN,
+		"Allow": s.E.Allow.Prefixes(), "T": s.E.Cfg.Score.Thresholds, "Steps": s.E.Policy.Steps,
+		"Msg": r.URL.Query().Get("m")})
+}
+
+// modeSet — рубильник. Включить баны можно, только если адрес смотрящего
+// в белом списке: иначе первым забаненным легко оказаться самому.
+func (s *Server) modeSet(w http.ResponseWriter, r *http.Request) {
+	msg := ""
+	switch r.FormValue("do") {
+	case "enforce":
+		ip := viewer(r)
+		if own, _ := s.E.Allow.Allowed(ip); !own {
+			msg = "Твой адрес " + ip.String() + " не в белом списке — сначала добавь его"
+			break
+		}
+		if r.FormValue("confirm") != "on" {
+			msg = "Поставь галочку подтверждения"
+			break
+		}
+		if err := s.E.SetMode("enforce"); err != nil {
+			msg = err.Error()
+			break
+		}
+		msg = "Баны включены"
+		s.modeLog(r, "enforce")
+	case "observe":
+		if err := s.E.SetMode("observe"); err != nil {
+			msg = err.Error()
+			break
+		}
+		msg = "Баны выключены, правила Aegis сняты"
+		s.modeLog(r, "observe")
+	case "resume":
+		if err := s.E.Resume(); err != nil {
+			msg = err.Error()
+			break
+		}
+		msg = "Пауза снята"
+	}
+	http.Redirect(w, r, "/mode?m="+urlq(msg), http.StatusSeeOther)
+}
+
+func (s *Server) modeLog(r *http.Request, mode string) {
+	who := s.session(r).Sub
+	txt := "Aegis: режим «наблюдение» — баны выключены"
+	if mode == "enforce" {
+		txt = "Aegis: режим «баны» включён"
+	}
+	log.Printf("режим → %s (кто: %s, адрес: %s)", mode, who, viewer(r))
+	s.E.Notify.Now(fmt.Sprintf("%s (адрес %s)", txt, viewer(r)))
+}
+
+func (s *Server) apiMode(w http.ResponseWriter, r *http.Request) {
+	var q struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<16)).Decode(&q); err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.E.SetMode(q.Mode); err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	log.Printf("режим → %s (из командной строки)", q.Mode)
+	writeJSON(w, 200, map[string]any{"mode": s.E.Mode(), "enforcing": s.E.Enforcing()})
+}
+
 // ---------- API ----------
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -620,7 +734,7 @@ func readIP(r *http.Request) (ipReq, netip.Addr, error) {
 }
 
 func (s *Server) apiStatus(w http.ResponseWriter, r *http.Request) {
-	mode := s.E.Cfg.Mode
+	mode := s.E.Mode()
 	if s.E.Paused() {
 		mode += " (пауза после panic)"
 	}
@@ -983,4 +1097,14 @@ func bucketName(b string) string {
 func urlq(s string) string {
 	r := strings.NewReplacer("%", "%25", "&", "%26", "+", "%2B", " ", "+", "#", "%23", "?", "%3F")
 	return r.Replace(s)
+}
+
+func engineHuman(d time.Duration) string {
+	switch {
+	case d >= 24*time.Hour && d%(24*time.Hour) == 0:
+		return fmt.Sprintf("%d сут", d/(24*time.Hour))
+	case d >= time.Hour && d%time.Hour == 0:
+		return fmt.Sprintf("%d ч", d/time.Hour)
+	}
+	return fmt.Sprintf("%d мин", d/time.Minute)
 }

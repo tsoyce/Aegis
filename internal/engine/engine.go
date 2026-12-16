@@ -50,6 +50,8 @@ type Engine struct {
 	dirty map[netip.Addr]int // адрес → новых хитов с последней записи профиля
 	quiet map[string]bool
 
+	enforce atomic.Bool // боевой режим; меняется из панели и CLI на ходу
+
 	Events  atomic.Int64 // всего событий с запуска
 	Started time.Time
 }
@@ -95,7 +97,16 @@ func New(cfg config.Config, st *store.Store, fw ban.Firewall) (*Engine, error) {
 	for _, k := range cfg.Telegram.QuietKeys {
 		e.quiet[k] = true
 	}
-	e.Banner = &ban.Banner{Enforce: cfg.Enforce(), FW: fw, Allow: al, Paused: e.Paused}
+	// v0.3: режим, выбранный в панели или `aegis mode`, хранится в data_dir
+	// и важнее строки mode в конфиге (конфиг в /etc агенту не записать).
+	if m, err := os.ReadFile(e.modeFile()); err == nil {
+		if v := strings.TrimSpace(string(m)); v == "observe" || v == "enforce" {
+			cfg.Mode = v
+			e.Cfg.Mode = v
+		}
+	}
+	e.enforce.Store(cfg.Enforce())
+	e.Banner = &ban.Banner{Enforce: e.enforce.Load, FW: fw, Allow: al, Paused: e.Paused}
 	return e, nil
 }
 
@@ -108,15 +119,58 @@ func (e *Engine) Paused() bool {
 }
 
 // Enforcing — баны ставятся на самом деле.
-func (e *Engine) Enforcing() bool { return e.Cfg.Enforce() && e.Banner.FW != nil && !e.Paused() }
+func (e *Engine) Enforcing() bool { return e.enforce.Load() && e.Banner.FW != nil && !e.Paused() }
+
+// Mode — observe или enforce.
+func (e *Engine) Mode() string {
+	if e.enforce.Load() {
+		return "enforce"
+	}
+	return "observe"
+}
+
+func (e *Engine) modeFile() string { return filepath.Join(e.Cfg.DataDir, "mode") }
+
+// SetMode переключает режим на ходу и запоминает выбор.
+// В боевой режим попадают только новые решения: записи «был бы бан»,
+// сделанные в наблюдении, в фаервол не переносятся.
+func (e *Engine) SetMode(mode string) error {
+	if mode != "observe" && mode != "enforce" {
+		return fmt.Errorf("режим %q: нужно observe или enforce", mode)
+	}
+	if mode == "enforce" && e.Banner.FW == nil {
+		return fmt.Errorf("нет фаервола: баны ставить нечем")
+	}
+	os.MkdirAll(e.Cfg.DataDir, 0o700)
+	if err := os.WriteFile(e.modeFile(), []byte(mode+"\n"), 0o600); err != nil {
+		return err
+	}
+	if mode == "observe" {
+		e.enforce.Store(false)
+		if e.Banner.FW != nil {
+			return e.Banner.FW.Teardown()
+		}
+		return nil
+	}
+	// Забыть «был бы бан» из наблюдения, оставить только настоящие баны.
+	e.mu.Lock()
+	e.banned = map[netip.Addr]time.Time{}
+	e.mu.Unlock()
+	e.enforce.Store(true)
+	return e.Setup()
+}
 
 // Setup создаёт таблицу nft и восстанавливает действующие баны.
 func (e *Engine) Setup() error {
 	now := e.Now()
 	if e.Store != nil {
 		bs, _ := e.Store.Bans(now, true, 100000)
+		enf := e.enforce.Load()
 		e.mu.Lock()
 		for _, b := range bs {
+			if enf && !b.Applied {
+				continue // «был бы бан» из наблюдения в фаервол не переносим
+			}
 			if a, err := netip.ParseAddr(b.IP); err == nil && b.Until.After(e.banned[a]) {
 				e.banned[a] = b.Until
 			}

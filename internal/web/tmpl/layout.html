@@ -17,12 +17,13 @@
   <a href="/feed" title="Кто приходил" {{if eq .Page "feed"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M2 21c0-4 3-7 7-7s7 3 7 7M17 4a4 4 0 0 1 0 8M22 21c0-3-2-5-4-6"/></svg><span>Гости</span></a>
   <a href="/bans" title="Баны" {{if eq .Page "bans"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/></svg><span>Баны</span></a>
   <a href="/ssh" title="SSH" {{if eq .Page "ssh"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><span>SSH</span></a>
+  <a href="/mode" title="Режим" {{if eq .Page "mode"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><rect x="2" y="7" width="20" height="10" rx="5"/><circle cx="{{if .Observe}}7{{else}}17{{end}}" cy="12" r="3"/></svg><span>Режим</span></a>
   <form method="post" action="/logout" class="out"><button title="Выйти" aria-label="Выйти"><svg viewBox="0 0 24 24"><path d="M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10"/></svg></button></form>
 </nav>
 {{end}}
 <main>
 {{if and (ne .Page "login") (or .Observe .Paused)}}
-<p class="banner">{{if .Paused}}Пауза после <code>aegis panic</code>: правила сняты, баны только записываются. Вернуть — <code>aegis resume</code>.{{else}}Режим наблюдения: Aegis никого не банит, а записывает, кого забанил бы.{{end}}</p>
+<p class="banner"><span>{{if .Paused}}Пауза после <code>aegis panic</code>: правила сняты, баны только записываются. Вернуть — <code>aegis resume</code>.{{else}}Режим наблюдения: Aegis никого не банит, а записывает, кого забанил бы. <a href="/mode">Режим</a>{{end}}</span></p>
 {{end}}
 {{template "content" .}}
 </main>

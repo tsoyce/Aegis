@@ -169,3 +169,33 @@ func TestBotsNotStoredRaw(t *testing.T) {
 }
 
 var _ ban.Firewall = (*fw)(nil)
+
+func TestSetMode(t *testing.T) {
+	e, f, st := newEngine(t, "observe")
+	brute(e, "203.0.113.40", 10, t0) // «был бы бан»
+	if err := e.SetMode("enforce"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.bans) != 0 {
+		t.Fatalf("запись наблюдения ушла в фаервол: %v", f.bans)
+	}
+	brute(e, "203.0.113.41", 10, t0.Add(time.Minute))
+	if _, ok := f.bans[netip.MustParseAddr("203.0.113.41")]; !ok {
+		t.Fatal("после включения новые нарушители не банятся")
+	}
+	// Режим переживает перезапуск: читается из data_dir, а не из конфига.
+	e2, err := New(e.Cfg, st, f)
+	if err != nil || e2.Mode() != "enforce" {
+		t.Fatalf("режим после перезапуска: %v %s", err, e2.Mode())
+	}
+	if err := e.SetMode("observe"); err != nil || f.teardown == 0 {
+		t.Fatal("выключение не сняло таблицу")
+	}
+	brute(e, "203.0.113.42", 10, t0.Add(2*time.Minute))
+	if _, ok := f.bans[netip.MustParseAddr("203.0.113.42")]; ok {
+		t.Fatal("в наблюдении поставлен бан")
+	}
+	if e.SetMode("chaos") == nil {
+		t.Fatal("принят неизвестный режим")
+	}
+}

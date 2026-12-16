@@ -47,6 +47,7 @@ const usage = `aegis — сторож сервера
   aegis allow IP|СЕТЬ       в белый список навсегда
   aegis panic               снять ВСЕ правила Aegis за секунду и поставить паузу
   aegis resume              снять паузу
+  aegis mode observe|enforce переключить режим (запоминается)
   aegis check               проверить конфиг
   aegis install             установить (systemd, режим наблюдения)
   aegis uninstall [-purge]  удалить и вернуть сервер как было
@@ -119,6 +120,12 @@ func main() {
 		fmt.Printf("Правила Aegis сняты за %s. Агент на паузе: баны только записываются.\nВернуть: aegis resume\n", time.Since(start).Round(time.Millisecond))
 	case "resume":
 		call("POST", "/api/resume", nil)
+	case "mode":
+		if len(pos) == 0 {
+			call("GET", "/api/status", nil)
+			return
+		}
+		call("POST", "/api/mode", map[string]string{"mode": pos[0]})
 	case "check":
 		c := load()
 		if _, err := regexp.Compile(c.Web.SiteFrom); err != nil {
