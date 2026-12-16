@@ -146,3 +146,15 @@ body.bare{display:grid;place-items:center;grid-template-columns:minmax(0,1fr)}
 .remember{gap:8px}
 .remember input{flex:1 1 200px}
 .small{font-size:14px}
+
+/* v0.4.1: знак по брендбуку — от 40 px соты, мельче знак сплошной */
+.brand{display:flex;align-items:center;gap:24px;margin:0 0 28px}
+.brand-mark{height:96px;width:auto;display:block}
+.brand-name{font-size:56px;font-weight:800;letter-spacing:-.03em;line-height:1;margin:0}
+.brand-sub{display:block;margin-top:6px;font-size:15px;font-weight:600;color:var(--mute)}
+.brand.sm{gap:16px;margin:0 0 4px}
+.brand.sm .brand-mark{height:48px}
+.brand.sm .brand-name{font-size:32px}
+.brand.sm .brand-sub{font-size:13px;margin-top:2px}
+.sr-title{margin-top:0}
+@media(max-width:640px){.brand{gap:16px}.brand-mark{height:56px}.brand-name{font-size:36px}}
