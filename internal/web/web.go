@@ -764,9 +764,9 @@ func (s *Server) healthPage(w http.ResponseWriter, r *http.Request) {
 	diskBad := total > 0 && free*10 < total
 	add("База", fmt.Sprintf("%d МБ", db>>20), fmt.Sprintf("на диске свободно %d ГБ из %d; события хранятся %s", free>>30, total>>30, engineHuman(cfg.Store.Events.Duration)), diskBad)
 
-	mode := "наблюдение: в фаервол ничего не ставится"
+	mode := "защита отключена: только наблюдение"
 	if s.E.Enforcing() {
-		mode = "баны включены"
+		mode = "защита включена"
 	} else if s.E.Paused() {
 		mode = "пауза после panic"
 	}
@@ -1009,7 +1009,7 @@ func (s *Server) modePage(w http.ResponseWriter, r *http.Request) {
 		"Msg": r.URL.Query().Get("m")})
 }
 
-// modeSet — рубильник. Включить баны можно, только если адрес смотрящего
+// modeSet — рубильник. Включить защиту (баны) можно, только если адрес смотрящего
 // в белом списке: иначе первым забаненным легко оказаться самому.
 func (s *Server) modeSet(w http.ResponseWriter, r *http.Request) {
 	msg := ""
@@ -1028,14 +1028,14 @@ func (s *Server) modeSet(w http.ResponseWriter, r *http.Request) {
 			msg = err.Error()
 			break
 		}
-		msg = "Баны включены"
+		msg = "Защита включена"
 		s.modeLog(r, "enforce")
 	case "observe":
 		if err := s.E.SetMode("observe"); err != nil {
 			msg = err.Error()
 			break
 		}
-		msg = "Баны выключены, правила Aegis сняты"
+		msg = "Защита отключена: правила Aegis сняты, наблюдение продолжается"
 		s.modeLog(r, "observe")
 	case "resume":
 		if err := s.E.Resume(); err != nil {
@@ -1051,9 +1051,9 @@ func (s *Server) modeSet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) modeLog(r *http.Request, mode string) {
-	txt := "Aegis: режим «наблюдение» — баны выключены"
+	txt := "Aegis: защита отключена — только наблюдение"
 	if mode == "enforce" {
-		txt = "Aegis: режим «баны» включён"
+		txt = "Aegis: защита включена"
 	}
 	s.E.Notify.Now(fmt.Sprintf("%s (адрес %s)", txt, viewer(r)))
 }

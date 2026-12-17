@@ -166,6 +166,23 @@ func TestModeSwitchNeedsOwnAddress(t *testing.T) {
 	if e.Mode() != "observe" {
 		t.Fatal("выключение не сработало")
 	}
+	// v0.5.1: Aegis — защитник сервера: рубильник называется «защита».
+	page := func() string {
+		r := httptest.NewRequest("GET", "/mode", nil)
+		r.RemoteAddr = "127.0.0.1:5000"
+		r.Header.Set("X-Real-IP", "198.51.100.7")
+		r.AddCookie(c)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Body.String()
+	}
+	if b := page(); !strings.Contains(b, "Защита отключена") || !strings.Contains(b, "Включить защиту") || strings.Contains(b, "Баны включены") {
+		t.Fatal("экран «Режим» без слов про защиту")
+	}
+	post("127.0.0.1:5000", "198.51.100.7", "do=enforce&confirm=on")
+	if b := page(); !strings.Contains(b, "Защита включена") || !strings.Contains(b, "Отключить защиту") {
+		t.Fatal("включённая защита не названа защитой")
+	}
 }
 
 type nopFW struct{}

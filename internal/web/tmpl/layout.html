@@ -33,7 +33,7 @@
 </div>
 {{end}}
 {{if and .Who (or .Observe .Paused)}}
-<p class="banner"><span>{{if .Paused}}Пауза после <code>aegis panic</code>: правила сняты, баны только записываются. Вернуть — <code>aegis resume</code>.{{else}}Режим наблюдения: Aegis никого не банит, а записывает, кого забанил бы. <a href="/mode">Режим</a>{{end}}</span></p>
+<p class="banner"><span>{{if .Paused}}Пауза после <code>aegis panic</code>: правила сняты, баны только записываются. Вернуть — <code>aegis resume</code>.{{else}}Защита отключена: Aegis наблюдает и записывает, кого забанил бы, но никого не банит. <a href="/mode">Режим</a>{{end}}</span></p>
 {{end}}
 {{template "content" .}}
 </main>
