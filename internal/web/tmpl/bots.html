@@ -1,0 +1,41 @@
+{{define "content"}}
+<h1>Боты</h1>
+{{with .Msg}}<p class="banner ok">{{.}}</p>{{end}}
+<div class="card botstate">
+  {{if not .Enabled}}
+  <p><b>Правила сохраняются, но в nginx пока не применяются.</b> Включается один раз на сервере: <code>aegis nginx-enable</code>. Выключить и убрать всё: <code>aegis nginx-off</code>.</p>
+  {{else if not .Applied}}
+  <p>Применение включено. Правила ещё ни разу не применялись: сохрани их ниже.</p>
+  {{else if .Result.OK}}
+  <p><span class="chip c-ok">в nginx</span> Применено {{date .Result.At}}. Действует на {{.Result.Covered}} из {{.Result.Sites}} сайтов{{if lt .Result.Covered .Result.Sites}}: у остальных в конфиге свой limit_req, он отменяет общие правила{{end}}.</p>
+  {{else}}
+  <p><span class="chip c-ban">не применено</span> {{date .Result.At}}: {{.Result.Error}}</p>
+  {{end}}
+  <p class="note">«Замедлить» — не больше 30 запросов в минуту на бота и сайт. «Закрыть» — 1 запрос в минуту. Сверх лимита бот получает 429 («слишком часто»), люди и поисковики не затрагиваются. Каждое применение проверяется <code>nginx -t</code>, при ошибке прежние правила возвращаются.</p>
+</div>
+<form method="post" class="bots">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<h2>Все сайты · за неделю</h2>
+<div class="card list">
+  <div class="li"><span class="grow"><b>Все ИИ-краулеры</b></span><span></span>{{template "act" (pair "a|*|*" .All)}}</div>
+  {{range .Global}}<div class="li"><span class="grow">{{.Name}}</span><span class="mute">{{num .N}}</span>{{template "act" (pair (printf "a|*|%s" .Name) .Action)}}</div>{{end}}
+</div>
+<h2>По сайтам · ИИ-краулеры за неделю</h2>
+<div class="sites">
+{{range .Sites}}{{$site := .Site}}
+<div class="card list">
+  <div class="li"><span class="grow"><b>{{.Site}}</b></span><span class="mute">{{num .N}}</span>{{template "act" (pair (printf "a|%s|*" .Site) .Action)}}</div>
+  {{range .Bots}}<div class="li sub"><span class="grow">{{.Name}}</span><span class="mute">{{num .N}}</span>{{template "act" (pair (printf "a|%s|%s" $site .Name) .Action)}}</div>{{end}}
+</div>
+{{else}}<p class="mute">За неделю ИИ-краулеров не было.</p>{{end}}
+</div>
+<div class="actions"><button class="btn pri">Сохранить{{if .Enabled}} и применить{{end}}</button></div>
+</form>
+{{end}}
+
+{{define "act"}}<select name="{{.K}}" aria-label="Что делать">
+  <option value="" {{if eq .V ""}}selected{{end}}>{{if eq .K "a|*|*"}}пускать{{else}}как везде{{end}}</option>
+  <option value="allow" {{if eq .V "allow"}}selected{{end}}>пускать</option>
+  <option value="slow" {{if eq .V "slow"}}selected{{end}}>замедлить</option>
+  <option value="block" {{if eq .V "block"}}selected{{end}}>закрыть</option>
+</select>{{end}}

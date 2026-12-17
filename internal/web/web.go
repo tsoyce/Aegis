@@ -3,25 +3,40 @@
 package web
 
 import (
+	"bytes"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html/template"
 	"io/fs"
+	"log"
+	"net"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/tsoyce/aegis/internal/bots"
 	"github.com/tsoyce/aegis/internal/engine"
 	"github.com/tsoyce/aegis/internal/event"
+	"github.com/tsoyce/aegis/internal/nginx"
 	"github.com/tsoyce/aegis/internal/score"
+	sensorpkg "github.com/tsoyce/aegis/internal/sensor"
+	"github.com/tsoyce/aegis/internal/sso"
 	"github.com/tsoyce/aegis/internal/store"
 )
 
@@ -37,17 +52,31 @@ type Server struct {
 	E *engine.Engine
 	S *store.Store
 
+	SSO *sso.Client
+
 	t      map[string]*template.Template
 	secret []byte
+
+	mu      sync.Mutex
+	revoked map[string]time.Time // sub → сессии, выданные раньше, недействительны
 }
 
 func New(e *engine.Engine) (*Server, error) {
-	s := &Server{E: e, S: e.Store, t: map[string]*template.Template{}}
-	h := sha256.Sum256([]byte("aegis-panel|" + e.Cfg.Panel.Password))
+	s := &Server{E: e, S: e.Store, t: map[string]*template.Template{}, revoked: map[string]time.Time{},
+		SSO: sso.New(e.Cfg.SSO.Issuer, e.Cfg.DataDir)}
+	key, err := panelKey(e.Cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	// v1.1: ключ сессий — случайный и свой, а не производный от пароля:
+	// с входом через SSO пароля может не быть вовсе. Смена пароля по-прежнему
+	// гасит сессии, вошедшие паролем.
+	h := sha256.Sum256(append(key, []byte("|"+e.Cfg.Panel.Password)...))
 	s.secret = h[:]
 	funcs := template.FuncMap{
 		"ago":     ago,
 		"clock":   func(t time.Time) string { return t.Local().Format("15:04:05") },
+		"hm":      func(t time.Time) string { return t.Local().Format("15:04") },
 		"date":    func(t time.Time) string { return t.Local().Format("02.01 15:04") },
 		"num":     num,
 		"verdict": verdict,
@@ -68,6 +97,17 @@ func New(e *engine.Engine) (*Server, error) {
 		"left":      func(t time.Time) string { return left(time.Until(t)) },
 		"deg":       func(v int) int { return v * 360 / 100 },
 		"levelname": levelName,
+		"dur":       func(d time.Duration) string { return engineHuman(d) },
+		"isnet":     func(s string) bool { return strings.Contains(s, "/") },
+		"pair":      func(k, v string) map[string]string { return map[string]string{"K": k, "V": v} },
+		// v0.3: код страны в ленте (пусто без баз гео).
+		"cc": func(ip string) string {
+			a, err := netip.ParseAddr(ip)
+			if err != nil || e.Geo == nil {
+				return ""
+			}
+			return e.Geo.Lookup(a).Country
+		},
 	}
 	pages, _ := fs.Glob(tmplFS, "tmpl/*.html")
 	for _, p := range pages {
@@ -89,21 +129,40 @@ func (s *Server) Panel() http.Handler {
 	m := http.NewServeMux()
 	st, _ := fs.Sub(staticFS, "static")
 	m.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(st))))
+	// v0.4.1: манифест портала для SSO — по нему провайдер берёт логотип
+	// и цвет портала. Секретов в нём нет, поэтому он открыт и мимо замка.
+	m.HandleFunc("GET /.well-known/sso-portal.json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		writeJSON(w, 200, map[string]any{"sso_portal": 1, "name": "Aegis",
+			"branding": map[string]string{"accent": "#FF3E6C", "logo": "/static/logo.png", "tagline": "Страж сервера"}})
+	})
 	m.HandleFunc("GET /login", s.loginPage)
 	m.HandleFunc("POST /login", s.login)
 	m.HandleFunc("POST /logout", s.logout)
+	m.HandleFunc("GET /sso/start", s.ssoStart)
+	m.HandleFunc("GET /sso/callback.php", s.ssoCallback)
+	m.HandleFunc("GET /sso/install.php", s.ssoInstall)
+	m.HandleFunc("POST /sso/backchannel.php", s.ssoBackchannel)
 	m.HandleFunc("GET /{$}", s.auth(s.summary))
 	m.HandleFunc("GET /feed", s.auth(s.feed))
 	m.HandleFunc("GET /feed/stream", s.auth(s.stream))
 	m.HandleFunc("GET /ip/{ip}", s.auth(s.ipCard))
 	m.HandleFunc("POST /ip/{ip}", s.auth(s.csrf(s.ipAction)))
 	m.HandleFunc("GET /bans", s.auth(s.bans))
+	m.HandleFunc("POST /bans/lift", s.auth(s.csrf(s.liftBan)))
 	m.HandleFunc("GET /ssh", s.auth(s.ssh))
+	m.HandleFunc("GET /bots", s.auth(s.botsPage))
+	m.HandleFunc("POST /bots", s.auth(s.csrf(s.botsSave)))
+	m.HandleFunc("GET /health", s.auth(s.healthPage))
+	m.HandleFunc("GET /access", s.auth(s.accessPage))
+	m.HandleFunc("POST /access", s.auth(s.csrf(s.accessSet)))
+	m.HandleFunc("GET /mode", s.auth(s.modePage))
+	m.HandleFunc("POST /mode", s.auth(s.csrf(s.modeSet)))
 	// API сайтов
 	m.HandleFunc("POST /v1/events", s.site(s.apiEvents))
 	m.HandleFunc("POST /v1/check", s.site(s.apiCheck))
 	m.HandleFunc("GET /v1/ip/{ip}", s.site(s.apiIP))
-	return secure(m)
+	return secure(s.gate(m))
 }
 
 // Control — обработчик для unix-сокета (только root): управление из CLI.
@@ -114,8 +173,35 @@ func (s *Server) Control() http.Handler {
 	m.HandleFunc("POST /api/unban", s.apiUnban)
 	m.HandleFunc("POST /api/allow", s.apiAllow)
 	m.HandleFunc("POST /api/resume", s.apiResume)
+	m.HandleFunc("POST /api/mode", s.apiMode)
+	m.HandleFunc("GET /api/panel", s.apiPanel)
+	m.HandleFunc("POST /api/panel", s.apiPanel)
+	m.HandleFunc("GET /api/weekly", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]string{"text": s.E.Weekly(time.Now())})
+	})
 	m.HandleFunc("GET /v1/ip/{ip}", s.apiIP)
 	m.HandleFunc("POST /v1/check", s.apiCheck)
+	// v0.5: слой «Опыт».
+	m.HandleFunc("GET /api/learn", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"status": s.E.Learn.Status(time.Now()), "top": s.E.Learn.Top(15)})
+	})
+	m.HandleFunc("GET /api/learn/ip/{ip}", func(w http.ResponseWriter, r *http.Request) {
+		ip, err := netip.ParseAddr(r.PathValue("ip"))
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": "нужен адрес"})
+			return
+		}
+		writeJSON(w, 200, s.E.Learn.Explain(ip.Unmap(), time.Now()))
+	})
+	m.HandleFunc("POST /api/learn/sleep", func(w http.ResponseWriter, r *http.Request) {
+		if !s.E.Learn.Cfg.Enabled {
+			writeJSON(w, 409, map[string]string{"error": "опыт выключен: [learn] enabled = true"})
+			return
+		}
+		st := s.E.Learn.Sleep(time.Now())
+		s.E.Audit("root", "learn_sleep", "", fmt.Sprintf("модель %d", st.Model))
+		writeJSON(w, 200, st)
+	})
 	return m
 }
 
@@ -136,36 +222,90 @@ func (s *Server) sign(v string) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
-func (s *Server) session(r *http.Request) string {
+// panelKey — 32 случайных байта в data_dir, создаются при первом запуске.
+func panelKey(dir string) ([]byte, error) {
+	p := filepath.Join(dir, "panel.key")
+	if b, err := os.ReadFile(p); err == nil && len(b) >= 32 {
+		return b, nil
+	}
+	os.MkdirAll(dir, 0o700)
+	b := make([]byte, 32)
+	rand.Read(b)
+	return b, os.WriteFile(p, b, 0o600)
+}
+
+// Сессия в cookie: срок.выдана.кто.подпись; «кто» — sub из SSO или «password».
+type session struct {
+	Sub    string
+	Issued time.Time
+	Raw    string
+}
+
+func (s *Server) session(r *http.Request) session {
 	c, err := r.Cookie("aegis")
 	if err != nil {
-		return ""
+		return session{}
 	}
-	exp, sig, ok := strings.Cut(c.Value, ".")
-	if !ok || !hmac.Equal([]byte(sig), []byte(s.sign("s|"+exp))) {
-		return ""
+	parts := strings.Split(c.Value, ".")
+	if len(parts) != 4 {
+		return session{}
 	}
-	if n, _ := strconv.ParseInt(exp, 10, 64); time.Now().Unix() > n {
-		return ""
+	body := strings.Join(parts[:3], ".")
+	if !hmac.Equal([]byte(parts[3]), []byte(s.sign("s|"+body))) {
+		return session{}
 	}
-	return c.Value
+	exp, _ := strconv.ParseInt(parts[0], 10, 64)
+	iat, _ := strconv.ParseInt(parts[1], 10, 64)
+	sub, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil || time.Now().Unix() > exp {
+		return session{}
+	}
+	ss := session{Sub: string(sub), Issued: time.Unix(iat, 0), Raw: c.Value}
+	s.mu.Lock()
+	rv, ok := s.revoked[ss.Sub]
+	s.mu.Unlock()
+	if ok && !ss.Issued.After(rv) {
+		return session{} // провайдер прислал выход
+	}
+	if ss.Sub == "password" && s.E.Cfg.Panel.Password == "" {
+		return session{}
+	}
+	return ss
+}
+
+func (s *Server) startSession(w http.ResponseWriter, r *http.Request, sub string) {
+	now := time.Now()
+	body := fmt.Sprintf("%d.%d.%s", now.Add(12*time.Hour).Unix(), now.Unix(), base64.RawURLEncoding.EncodeToString([]byte(sub)))
+	// Lax, а не Strict: после входа браузер приходит редиректом от провайдера.
+	http.SetCookie(w, &http.Cookie{Name: "aegis", Value: body + "." + s.sign("s|"+body), Path: "/", HttpOnly: true,
+		SameSite: http.SameSiteLaxMode, Secure: secureReq(r), MaxAge: 12 * 3600})
+}
+
+func secureReq(r *http.Request) bool {
+	return r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
 }
 
 func (s *Server) auth(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.E.Cfg.Panel.Password == "" {
-			http.Error(w, "Панель выключена: задайте panel.password в /etc/aegis/aegis.toml", http.StatusForbidden)
+		if s.E.Cfg.Panel.Password == "" && !s.SSO.Enabled() {
+			http.Error(w, "Панель выключена: задайте panel.password или sso.issuer в /etc/aegis/aegis.toml", http.StatusForbidden)
 			return
 		}
-		if s.session(r) == "" {
+		ss := s.session(r)
+		if ss.Sub == "" {
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		}
+		// v0.4: сессия по паролю действует только с доверенного места.
+		if ss.Sub == "password" && !s.trusted(r).OK {
+			http.Redirect(w, r, "/login?e="+urlq("С этого адреса вход только через SSO"), http.StatusSeeOther)
 			return
 		}
 		h(w, r)
 	}
 }
 
-func (s *Server) csrfToken(r *http.Request) string { return s.sign("c|" + s.session(r))[:32] }
+func (s *Server) csrfToken(r *http.Request) string { return s.sign("c|" + s.session(r).Raw)[:32] }
 
 func (s *Server) csrf(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -177,26 +317,141 @@ func (s *Server) csrf(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func (s *Server) loginData(errText string) map[string]any {
+	d := map[string]any{"Title": "Вход", "Error": errText, "Password": s.E.Cfg.Panel.Password != ""}
+	if s.SSO.Enabled() {
+		if cr := s.SSO.Creds(); cr != nil {
+			d["SSO"] = cr.AppName
+			if cr.AppName == "" {
+				d["SSO"] = "SSO"
+			}
+		} else {
+			d["SSONotInstalled"] = true
+		}
+	}
+	return d
+}
+
 func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
-	s.render(w, r, "login", map[string]any{"Title": "Вход"})
+	d := s.loginData(r.URL.Query().Get("e"))
+	if !s.trusted(r).OK {
+		d["Password"] = false // замок открыт, а место чужое: только SSO
+		d["Outside"] = true
+	}
+	s.render(w, r, "login", d)
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	pw := s.E.Cfg.Panel.Password
 	if pw == "" || subtle.ConstantTimeCompare([]byte(r.FormValue("password")), []byte(pw)) != 1 {
 		time.Sleep(time.Second) // перебор пароля панели — медленно
-		s.render(w, r, "login", map[string]any{"Title": "Вход", "Error": "Неверный пароль"})
+		s.render(w, r, "login", s.loginData("Неверный пароль"))
 		return
 	}
-	exp := strconv.FormatInt(time.Now().Add(12*time.Hour).Unix(), 10)
-	http.SetCookie(w, &http.Cookie{Name: "aegis", Value: exp + "." + s.sign("s|"+exp), Path: "/", HttpOnly: true,
-		SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https", MaxAge: 12 * 3600})
+	s.startSession(w, r, "password")
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	ss := s.session(r)
 	http.SetCookie(w, &http.Cookie{Name: "aegis", Value: "", Path: "/", MaxAge: -1})
+	if ss.Sub != "" && ss.Sub != "password" {
+		if u := s.SSO.LogoutURL(r.Context()); u != "" {
+			http.Redirect(w, r, u, http.StatusSeeOther)
+			return
+		}
+	}
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+// ---------- вход через SSO ----------
+
+// ssoStart — отправить браузер к провайдеру. state, nonce и verifier PKCE
+// живут в подписанной cookie на 10 минут.
+func (s *Server) ssoStart(w http.ResponseWriter, r *http.Request) {
+	f := sso.NewFlow()
+	u, err := s.SSO.AuthURL(r.Context(), f)
+	if err != nil {
+		http.Redirect(w, r, "/login?e="+urlq(err.Error()), http.StatusSeeOther)
+		return
+	}
+	body := f.State + "." + f.Nonce + "." + f.Verifier
+	http.SetCookie(w, &http.Cookie{Name: "aegis_flow", Value: body + "." + s.sign("f|"+body), Path: "/", HttpOnly: true,
+		SameSite: http.SameSiteLaxMode, Secure: secureReq(r), MaxAge: 600})
+	http.Redirect(w, r, u, http.StatusSeeOther)
+}
+
+func (s *Server) ssoCallback(w http.ResponseWriter, r *http.Request) {
+	fail := func(msg string) {
+		http.Redirect(w, r, "/login?e="+urlq(msg), http.StatusSeeOther)
+	}
+	c, err := r.Cookie("aegis_flow")
+	http.SetCookie(w, &http.Cookie{Name: "aegis_flow", Value: "", Path: "/", MaxAge: -1})
+	if err != nil {
+		fail("Вход устарел, начните заново")
+		return
+	}
+	p := strings.Split(c.Value, ".")
+	if len(p) != 4 || !hmac.Equal([]byte(p[3]), []byte(s.sign("f|"+strings.Join(p[:3], ".")))) {
+		fail("Вход устарел, начните заново")
+		return
+	}
+	f := sso.Flow{State: p[0], Nonce: p[1], Verifier: p[2]}
+	q := r.URL.Query()
+	if e := q.Get("error"); e != "" {
+		fail("Провайдер отказал: " + e)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(f.State)) != 1 {
+		fail("Вход устарел, начните заново")
+		return
+	}
+	cl, err := s.SSO.Exchange(r.Context(), q.Get("code"), f)
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+	if !s.SSO.Allowed(cl, s.E.Cfg.SSO.MinLevel) {
+		fail("У этой учётной записи нет доступа к панели")
+		return
+	}
+	s.startSession(w, r, cl.Sub)
+	s.loginNotice(r, cl.Sub)
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// ssoInstall — ссылка установки от провайдера: билет меняется на реквизиты.
+// Билет одноразовый и живёт минуты — он и есть авторизация этого шага.
+func (s *Server) ssoInstall(w http.ResponseWriter, r *http.Request) {
+	t := r.URL.Query().Get("ticket")
+	d := map[string]any{"Title": "Подключение входа"}
+	if t == "" {
+		d["Error"] = "В ссылке нет билета"
+	} else if cr, err := s.SSO.Install(r.Context(), t); err != nil {
+		d["Error"] = err.Error()
+	} else {
+		d["Done"] = cr
+	}
+	s.render(w, r, "install", d)
+}
+
+// ssoBackchannel — провайдер сообщает о выходе: сессии этого человека,
+// выданные раньше, гаснут.
+func (s *Server) ssoBackchannel(w http.ResponseWriter, r *http.Request) {
+	cl, err := s.SSO.Verify(r.Context(), r.FormValue("logout_token"))
+	if err != nil || cl.Events == nil || cl.Nonce != "" {
+		http.Error(w, "logout_token не принят", http.StatusBadRequest)
+		return
+	}
+	if _, ok := cl.Events["http://schemas.openid.net/event/backchannel-logout"]; !ok {
+		http.Error(w, "нет события выхода", http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	s.revoked[cl.Sub] = time.Now()
+	s.mu.Unlock()
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
 }
 
 // ---------- страницы ----------
@@ -204,15 +459,25 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, data map[string]any) {
 	data["Page"] = name
 	data["Version"] = Version
-	data["Observe"] = !s.E.Cfg.Enforce()
+	data["Observe"] = !s.E.Enforcing() && !s.E.Paused()
 	data["Paused"] = s.E.Paused()
-	if s.session(r) != "" {
+	if ss := s.session(r); ss.Sub != "" {
 		data["CSRF"] = s.csrfToken(r)
+		data["Who"] = ss.Sub
+		// v0.4: полоса замка в шапке.
+		data["OpenUntil"] = s.OpenUntil()
+		data["Here"] = s.trusted(r)
+	}
+	// v0.3: сначала в буфер — ошибка шаблона не смешивается с половиной
+	// страницы, а обрыв соединения клиентом не даёт второй WriteHeader.
+	var buf bytes.Buffer
+	if err := s.t[name].Execute(&buf, data); err != nil {
+		log.Printf("шаблон %s: %v", name, err)
+		http.Error(w, "ошибка страницы: "+err.Error(), 500)
+		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := s.t[name].Execute(w, data); err != nil {
-		http.Error(w, err.Error(), 500)
-	}
+	w.Write(buf.Bytes())
 }
 
 type tile struct {
@@ -389,6 +654,7 @@ func (s *Server) ipAction(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		msg = err.Error()
 	}
+	s.E.Audit(s.session(r).Sub, r.FormValue("do"), ip.String(), msg)
 	http.Redirect(w, r, "/ip/"+ip.String()+"?m="+urlq(msg), http.StatusSeeOther)
 }
 
@@ -396,7 +662,17 @@ func (s *Server) bans(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	active, _ := s.S.Bans(now, true, 500)
 	recent, _ := s.S.Bans(now, false, 100)
-	s.render(w, r, "bans", map[string]any{"Title": "Баны", "Active": active, "Recent": recent})
+	s.render(w, r, "bans", map[string]any{"Title": "Баны", "Active": active, "Recent": recent, "Msg": r.URL.Query().Get("m")})
+}
+
+func (s *Server) liftBan(w http.ResponseWriter, r *http.Request) {
+	t := r.FormValue("target")
+	msg := t + ": бан снят"
+	if err := s.E.Lift(t); err != nil {
+		msg = err.Error()
+	}
+	s.E.Audit(s.session(r).Sub, "unban", t, msg)
+	http.Redirect(w, r, "/bans?m="+urlq(msg), http.StatusSeeOther)
 }
 
 func (s *Server) ssh(w http.ResponseWriter, r *http.Request) {
@@ -415,6 +691,389 @@ func (s *Server) ssh(w http.ResponseWriter, r *http.Request) {
 		"Fails": fails, "IPs": ips, "Hourly": s.S.Hourly("ssh", "ssh_fail", time.Now(), 24)})
 }
 
+// v0.3: экран «Здоровье» — сам страж: датчики, очередь, память, диск,
+// связи; ниже журнал действий людей.
+
+type hrow struct {
+	K, V, D string
+	Bad     bool
+}
+
+func (s *Server) healthPage(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	cfg := s.E.Cfg
+	var rows []hrow
+	add := func(k, v, d string, bad bool) { rows = append(rows, hrow{k, v, d, bad}) }
+
+	up := now.Sub(s.E.Started)
+	add("Агент", "работает "+ago(s.E.Started), "версия "+Version, false)
+	var ru syscall.Rusage
+	syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
+	cpu := time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
+	pct := 0.0
+	if up > 0 {
+		pct = float64(cpu) / float64(up) * 100
+	}
+	rss := procRSS()
+	add("Ресурсы", fmt.Sprintf("%d МБ памяти, %.1f%% ядра", rss>>20, pct),
+		fmt.Sprintf("в среднем с запуска; потолок systemd 200 МБ и 25%%; горутин %d", runtime.NumGoroutine()), rss > 150<<20 || pct > 20)
+	qn, qc := s.E.Queue()
+	add("Очередь событий", fmt.Sprintf("%d из %d", qn, qc), fmt.Sprintf("разобрано с запуска: %s", num(int(s.E.Events.Load()))), qn*2 > qc)
+
+	sensor := func(name string, src event.Source, quiet time.Duration, d string) {
+		i := s.E.Sensor(src)
+		v, bad := "событий ещё не было", up > quiet
+		if !i.Last.IsZero() {
+			v, bad = "последнее "+ago(i.Last), now.Sub(i.Last) > quiet
+		}
+		if i.Restarts > 0 {
+			d += fmt.Sprintf("; перезапусков %d, последняя ошибка %s: %s", i.Restarts, ago(i.ErrAt), i.Err)
+		}
+		add(name, v, d, bad)
+	}
+	sensor("Датчик SSH", event.SourceSSH, 6*time.Hour, "источник: "+cfg.SSH.Source+"; на открытом сервере попытки идут постоянно, тишина дольше 6 ч — повод проверить")
+	files := 0
+	if re, err := regexp.Compile(cfg.Web.SiteFrom); err == nil {
+		files = len((&sensorpkg.Web{Globs: cfg.Web.Logs, Exclude: cfg.Web.Exclude, SiteFrom: re}).Files())
+	}
+	sensor("Датчик сайтов", event.SourceWeb, 15*time.Minute, fmt.Sprintf("читает логов: %d", files))
+	if len(cfg.API.Sites) > 0 {
+		i := s.E.Sensor(event.SourceApp)
+		v := "сайты ещё ничего не присылали"
+		if !i.Last.IsZero() {
+			v = "последнее " + ago(i.Last)
+		}
+		var names []string
+		for _, a := range cfg.API.Sites {
+			names = append(names, a.Name)
+		}
+		add("Сообщения сайтов", v, "по API: "+strings.Join(names, ", "), false)
+	}
+
+	var db int64
+	for _, f := range []string{"aegis.db", "aegis.db-wal"} {
+		if st, err := os.Stat(filepath.Join(cfg.DataDir, f)); err == nil {
+			db += st.Size()
+		}
+	}
+	var fs syscall.Statfs_t
+	free, total := uint64(0), uint64(0)
+	if syscall.Statfs(cfg.DataDir, &fs) == nil {
+		free, total = fs.Bavail*uint64(fs.Bsize), fs.Blocks*uint64(fs.Bsize)
+	}
+	diskBad := total > 0 && free*10 < total
+	add("База", fmt.Sprintf("%d МБ", db>>20), fmt.Sprintf("на диске свободно %d ГБ из %d; события хранятся %s", free>>30, total>>30, engineHuman(cfg.Store.Events.Duration)), diskBad)
+
+	mode := "наблюдение: в фаервол ничего не ставится"
+	if s.E.Enforcing() {
+		mode = "баны включены"
+	} else if s.E.Paused() {
+		mode = "пауза после panic"
+	}
+	add("Фаервол", mode, fmt.Sprintf("действующих банов: %d; белый список: %d сетей", s.E.ActiveBans(), len(s.E.Allow.Prefixes())), s.E.Paused())
+
+	sso := "не настроен"
+	if s.SSO.Enabled() {
+		sso = "ждёт ссылку установки"
+		if s.SSO.Creds() != nil {
+			sso = "вход через " + cfg.SSO.Issuer
+		}
+	}
+	add("Вход в панель", sso, "", false)
+	tg := "выключен"
+	if s.E.Notify.Enabled() {
+		tg = "включён"
+		if cfg.Telegram.Weekly {
+			tg += ", недельный отчёт по понедельникам в 09:00"
+		}
+	}
+	add("Telegram", tg, fmt.Sprintf("вебхуков: %d", len(cfg.Webhook)), false)
+	ng, ngBad := "применение выключено (aegis nginx-enable)", false
+	if _, err := os.Stat(NginxUnit); err == nil {
+		ng = "включено, ещё не применялось"
+		if res, ok := nginx.ReadResult(nginx.DefaultPaths(cfg.DataDir)); ok {
+			if res.OK {
+				ng = fmt.Sprintf("применено %s, действует на %d из %d сайтов", ago(res.At), res.Covered, res.Sites)
+			} else {
+				ng, ngBad = "ошибка "+ago(res.At)+": "+res.Error, true
+			}
+		}
+	}
+	add("Правила ботов", ng, "", ngBad)
+	switch {
+	case s.E.Geo == nil:
+		add("Страна и сеть", "выключено", "geo.enabled = true в конфиге; базы DB-IP Lite, CC BY 4.0", false)
+	case !s.E.Geo.Ready():
+		add("Страна и сеть", "баз ещё нет", "агент скачает их сам (geo.update) или aegis geo-update", up > time.Hour)
+	default:
+		b := s.E.Geo.Built()
+		add("Страна и сеть", "базы от "+b.Local().Format("02.01.2006"), "IP Geolocation by DB-IP; обновление раз в месяц", now.Sub(b) > 70*24*time.Hour)
+	}
+
+	audit, _ := s.S.Audit(50)
+	bad := 0
+	for _, r := range rows {
+		if r.Bad {
+			bad++
+		}
+	}
+	s.render(w, r, "health", map[string]any{"Title": "Здоровье", "Rows": rows, "Bad": bad, "Audit": audit})
+}
+
+// procRSS — резидентная память процесса из /proc (0, если нет /proc).
+func procRSS() int64 {
+	b, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(l, "VmRSS:") {
+			f := strings.Fields(l)
+			if len(f) >= 2 {
+				v, _ := strconv.ParseInt(f[1], 10, 64)
+				return v << 10
+			}
+		}
+	}
+	return 0
+}
+
+// v0.3: экран «Боты» — ИИ-краулеры по сайтам и правила для nginx.
+
+type botLine struct {
+	Name, Action string
+	N            int
+}
+
+type botSite struct {
+	Site, Action string
+	N            int
+	Bots         []botLine
+}
+
+// NginxUnit — путь юнита применения; подменяется в тестах.
+var NginxUnit = nginx.PathUnit
+
+func (s *Server) botsPage(w http.ResponseWriter, r *http.Request) {
+	ai := map[string]bool{}
+	for _, n := range bots.AINames() {
+		ai[n] = true
+	}
+	rules, _ := s.S.BotRules()
+	act := map[[2]string]string{}
+	for _, ru := range rules {
+		act[[2]string{ru.Site, ru.Bot}] = ru.Action
+	}
+	hits, _ := s.S.BotHits(time.Now().Add(-7 * 24 * time.Hour))
+	total := map[string]int{}
+	sites := map[string]*botSite{}
+	site := func(name string) *botSite {
+		if sites[name] == nil {
+			sites[name] = &botSite{Site: name, Action: act[[2]string{name, nginx.Any}]}
+		}
+		return sites[name]
+	}
+	for _, h := range hits {
+		if !ai[h.Bot] || h.Site == "" {
+			continue
+		}
+		total[h.Bot] += h.N
+		st := site(h.Site)
+		st.N += h.N
+		st.Bots = append(st.Bots, botLine{Name: h.Bot, N: h.N, Action: act[[2]string{h.Site, h.Bot}]})
+	}
+	// Правила для сайтов и ботов без трафика за неделю тоже показываем:
+	// форма сохраняет весь набор разом, иначе они бы потерялись.
+	for _, ru := range rules {
+		if ru.Site == nginx.Any {
+			continue
+		}
+		st := site(ru.Site)
+		if ru.Bot == nginx.Any {
+			continue
+		}
+		found := false
+		for _, b := range st.Bots {
+			found = found || b.Name == ru.Bot
+		}
+		if !found {
+			st.Bots = append(st.Bots, botLine{Name: ru.Bot, Action: ru.Action})
+		}
+	}
+	for _, ru := range rules {
+		if ru.Site == nginx.Any && ru.Bot != nginx.Any {
+			if _, ok := total[ru.Bot]; !ok {
+				total[ru.Bot] = 0
+			}
+		}
+	}
+	var global []botLine
+	for n, c := range total {
+		global = append(global, botLine{Name: n, N: c, Action: act[[2]string{nginx.Any, n}]})
+	}
+	sort.Slice(global, func(i, j int) bool {
+		return global[i].N > global[j].N || global[i].N == global[j].N && global[i].Name < global[j].Name
+	})
+	var list []botSite
+	for _, st := range sites {
+		sort.Slice(st.Bots, func(i, j int) bool { return st.Bots[i].N > st.Bots[j].N })
+		list = append(list, *st)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].N > list[j].N || list[i].N == list[j].N && list[i].Site < list[j].Site
+	})
+
+	res, applied := nginx.ReadResult(nginx.DefaultPaths(s.E.Cfg.DataDir))
+	_, err := os.Stat(NginxUnit)
+	s.render(w, r, "bots", map[string]any{"Title": "Боты", "All": act[[2]string{nginx.Any, nginx.Any}],
+		"Global": global, "Sites": list, "Enabled": err == nil, "Result": res, "Applied": applied,
+		"Msg": r.URL.Query().Get("m")})
+}
+
+func (s *Server) botsSave(w http.ResponseWriter, r *http.Request) {
+	r.ParseForm()
+	var rules []nginx.Rule
+	var stored []store.BotRule
+	for k, v := range r.PostForm {
+		f := strings.Split(k, "|")
+		if len(f) != 3 || f[0] != "a" || len(v) == 0 || v[0] == "" {
+			continue
+		}
+		ru := nginx.Rule{Site: strings.ToLower(f[1]), Bot: f[2], Action: v[0]}
+		if err := ru.Validate(); err != nil {
+			http.Redirect(w, r, "/bots?m="+urlq(err.Error()), http.StatusSeeOther)
+			return
+		}
+		rules = append(rules, ru)
+		stored = append(stored, store.BotRule{Site: ru.Site, Bot: ru.Bot, Action: ru.Action})
+	}
+	conf, err := nginx.Render(rules, bots.AINames())
+	if err == nil {
+		err = s.S.SetBotRules(stored)
+	}
+	msg := fmt.Sprintf("Сохранено правил: %d.", len(rules))
+	if err != nil {
+		msg = err.Error()
+	} else if _, e := os.Stat(NginxUnit); e != nil {
+		msg += " В nginx пока не применяются: на сервере один раз aegis nginx-enable."
+	} else if e := nginx.Stage(nginx.DefaultPaths(s.E.Cfg.DataDir), conf); e != nil {
+		msg = "заготовка для nginx: " + e.Error()
+	} else {
+		msg += " Применяю в nginx (с проверкой nginx -t), итог — ниже через пару секунд."
+	}
+	s.E.Audit(s.session(r).Sub, "bots", "", msg)
+	http.Redirect(w, r, "/bots?m="+urlq(msg), http.StatusSeeOther)
+}
+
+// viewer — адрес того, кто смотрит панель. За своим nginx — X-Real-IP
+// (верим заголовку только с петли), через SSH-туннель — петля.
+func viewer(r *http.Request) netip.Addr {
+	host := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	a, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}
+	}
+	a = a.Unmap()
+	if a.IsLoopback() {
+		if x, err := netip.ParseAddr(strings.TrimSpace(r.Header.Get("X-Real-IP"))); err == nil {
+			return x.Unmap()
+		}
+	}
+	return a
+}
+
+func (s *Server) modePage(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	ip := viewer(r)
+	own, why := s.E.Allow.Allowed(ip)
+	active, _ := s.S.Bans(now, true, 100000)
+	would := 0
+	for _, b := range active {
+		if !b.Applied {
+			would++
+		}
+	}
+	day, _ := s.S.Bans(now.Add(-24*time.Hour), false, 100000)
+	dayN := 0
+	for _, b := range day {
+		if b.At.After(now.Add(-24 * time.Hour)) {
+			dayN++
+		}
+	}
+	s.render(w, r, "mode", map[string]any{"Title": "Режим", "Mode": s.E.Mode(), "Enforcing": s.E.Enforcing(),
+		"Viewer": ip.String(), "Own": own, "Why": why, "Would": would, "Day": dayN,
+		"Allow": s.E.Allow.Prefixes(), "T": s.E.Cfg.Score.Thresholds, "Steps": s.E.Policy.Steps,
+		"Msg": r.URL.Query().Get("m")})
+}
+
+// modeSet — рубильник. Включить баны можно, только если адрес смотрящего
+// в белом списке: иначе первым забаненным легко оказаться самому.
+func (s *Server) modeSet(w http.ResponseWriter, r *http.Request) {
+	msg := ""
+	switch r.FormValue("do") {
+	case "enforce":
+		ip := viewer(r)
+		if own, _ := s.E.Allow.Allowed(ip); !own {
+			msg = "Твой адрес " + ip.String() + " не в белом списке — сначала добавь его"
+			break
+		}
+		if r.FormValue("confirm") != "on" {
+			msg = "Поставь галочку подтверждения"
+			break
+		}
+		if err := s.E.SetMode("enforce"); err != nil {
+			msg = err.Error()
+			break
+		}
+		msg = "Баны включены"
+		s.modeLog(r, "enforce")
+	case "observe":
+		if err := s.E.SetMode("observe"); err != nil {
+			msg = err.Error()
+			break
+		}
+		msg = "Баны выключены, правила Aegis сняты"
+		s.modeLog(r, "observe")
+	case "resume":
+		if err := s.E.Resume(); err != nil {
+			msg = err.Error()
+			break
+		}
+		msg = "Пауза снята"
+	}
+	if do := r.FormValue("do"); do != "" {
+		s.E.Audit(s.session(r).Sub, "mode", do, msg+" (адрес "+viewer(r).String()+")")
+	}
+	http.Redirect(w, r, "/mode?m="+urlq(msg), http.StatusSeeOther)
+}
+
+func (s *Server) modeLog(r *http.Request, mode string) {
+	txt := "Aegis: режим «наблюдение» — баны выключены"
+	if mode == "enforce" {
+		txt = "Aegis: режим «баны» включён"
+	}
+	s.E.Notify.Now(fmt.Sprintf("%s (адрес %s)", txt, viewer(r)))
+}
+
+func (s *Server) apiMode(w http.ResponseWriter, r *http.Request) {
+	var q struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<16)).Decode(&q); err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.E.SetMode(q.Mode); err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	s.E.Audit("cli", "mode", q.Mode, "из командной строки")
+	writeJSON(w, 200, map[string]any{"mode": s.E.Mode(), "enforcing": s.E.Enforcing()})
+}
+
 // ---------- API ----------
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -430,6 +1089,10 @@ type ipReq struct {
 }
 
 func readIP(r *http.Request) (ipReq, netip.Addr, error) {
+	return readIPBody(r)
+}
+
+func readIPBody(r *http.Request) (ipReq, netip.Addr, error) {
 	var q ipReq
 	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<16)).Decode(&q); err != nil {
 		return q, netip.Addr{}, err
@@ -439,7 +1102,7 @@ func readIP(r *http.Request) (ipReq, netip.Addr, error) {
 }
 
 func (s *Server) apiStatus(w http.ResponseWriter, r *http.Request) {
-	mode := s.E.Cfg.Mode
+	mode := s.E.Mode()
 	if s.E.Paused() {
 		mode += " (пауза после panic)"
 	}
@@ -460,36 +1123,56 @@ func prefixes(ps []netip.Prefix) []string {
 }
 
 func (s *Server) apiBan(w http.ResponseWriter, r *http.Request) {
-	q, ip, err := readIP(r)
-	if err != nil {
+	var q ipReq
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<16)).Decode(&q); err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
 	var ttl time.Duration
+	var err error
 	if q.TTL != "" {
 		if ttl, err = time.ParseDuration(q.TTL); err != nil {
 			writeJSON(w, 400, map[string]string{"error": "ttl: " + err.Error()})
 			return
 		}
 	}
+	if p, perr := netip.ParsePrefix(strings.TrimSpace(q.IP)); perr == nil {
+		applied, err := s.E.ManualBanNet(p, ttl, q.Note)
+		if err != nil {
+			writeJSON(w, 409, map[string]string{"error": err.Error()})
+			return
+		}
+		s.E.Audit("cli", "ban", p.Masked().String(), q.Note)
+		writeJSON(w, 200, map[string]any{"net": p.Masked().String(), "applied": applied})
+		return
+	}
+	ip, err := netip.ParseAddr(strings.TrimSpace(q.IP))
+	ip = ip.Unmap()
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
 	applied, err := s.E.ManualBan(ip, ttl, q.Note)
 	if err != nil {
 		writeJSON(w, 409, map[string]string{"error": err.Error()})
 		return
 	}
+	s.E.Audit("cli", "ban", ip.String(), q.Note)
 	writeJSON(w, 200, map[string]any{"ip": ip.String(), "applied": applied})
 }
 
 func (s *Server) apiUnban(w http.ResponseWriter, r *http.Request) {
-	_, ip, err := readIP(r)
+	var q ipReq
+	err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<16)).Decode(&q)
 	if err == nil {
-		err = s.E.Unban(ip)
+		err = s.E.Lift(strings.TrimSpace(q.IP))
 	}
 	if err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ip": ip.String(), "unbanned": true})
+	s.E.Audit("cli", "unban", q.IP, "")
+	writeJSON(w, 200, map[string]any{"target": q.IP, "unbanned": true})
 }
 
 func (s *Server) apiAllow(w http.ResponseWriter, r *http.Request) {
@@ -502,6 +1185,7 @@ func (s *Server) apiAllow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
+	s.E.Audit("cli", "allow", q.IP, q.Note)
 	writeJSON(w, 200, map[string]any{"allowed": q.IP})
 }
 
@@ -510,6 +1194,7 @@ func (s *Server) apiResume(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
+	s.E.Audit("cli", "resume", "", "")
 	writeJSON(w, 200, map[string]any{"resumed": true, "enforcing": s.E.Enforcing()})
 }
 
@@ -802,4 +1487,14 @@ func bucketName(b string) string {
 func urlq(s string) string {
 	r := strings.NewReplacer("%", "%25", "&", "%26", "+", "%2B", " ", "+", "#", "%23", "?", "%3F")
 	return r.Replace(s)
+}
+
+func engineHuman(d time.Duration) string {
+	switch {
+	case d >= 24*time.Hour && d%(24*time.Hour) == 0:
+		return fmt.Sprintf("%d сут", d/(24*time.Hour))
+	case d >= time.Hour && d%time.Hour == 0:
+		return fmt.Sprintf("%d ч", d/time.Hour)
+	}
+	return fmt.Sprintf("%d мин", d/time.Minute)
 }

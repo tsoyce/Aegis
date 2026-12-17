@@ -4,7 +4,7 @@
   <div class="gauge" style="--deg:{{deg .Snap.Score}}deg"><span>{{.Snap.Score}}</span></div>
   <div>
     <h1 class="ip big">{{.IP}}</h1>
-    <p class="mute">{{levelname .Snap.Level}}{{with .Snap.Bot.Name}} · {{.}}{{end}}{{if .Snap.Own}} · свой ({{.Snap.Own}}){{end}}{{if not .Snap.Banned.IsZero}} · в бане, {{left .Snap.Banned}}{{end}}</p>
+    <p class="mute">{{levelname .Snap.Level}}{{with .Snap.Bot.Name}} · {{.}}{{end}}{{if .Snap.Own}} · свой ({{.Snap.Own}}){{end}}{{with .Snap.Geo.String}} · {{.}}{{end}}{{if .Snap.Geo.DC}} · хостинг{{end}}{{if not .Snap.Banned.IsZero}} · в бане{{with .Snap.Net}} вместе с подсетью {{.}}{{end}}, {{left .Snap.Banned}}{{end}}</p>
     <ul class="why">
       {{range .Snap.Reasons}}<li>{{.Text}}{{if gt .Count 1}} ×{{.Count}}{{end}}<b>+{{printf "%.0f" .Points}}</b></li>{{else}}<li class="mute">Причин для подозрений сейчас нет.</li>{{end}}
     </ul>
@@ -24,6 +24,16 @@
   {{with .Prof.Sites}}<div class="w"><span class="k">Сайты</span>{{.}}</div>{{end}}
 </div>
 {{end}}
+{{with .Snap.Learn}}{{if ne .Mode "off"}}
+<h2>Опыт <span class="chip c-w">тень</span></h2>
+<div class="card learn">
+  {{if .Safe}}<p class="mute">Свой адрес ({{.Safe}}): опыт ему баллов не добавляет.</p>
+  {{else if .Reasons}}<p>Добавил бы к счёту <b>+{{printf "%.0f" .Extra}}</b>. Пока это только наблюдение: в счёт и баны не идёт.</p>
+  <ul class="why">{{range .Reasons}}<li>{{.Text}}<b>+{{printf "%.0f" .Points}}</b></li>{{end}}</ul>
+  {{else}}<p class="mute">Не похож на прошлых нападавших.{{if eq .Model 0}} Модели ещё нет: первая появится после ночного пересчёта.{{end}}</p>{{end}}
+  {{if .Model}}<p class="note">Модель {{.Model}} · как это устроено — docs/LEARNING.md</p>{{end}}
+</div>
+{{end}}{{end}}
 {{if .Bans}}
 <h2>Баны</h2>
 <div class="card list">{{range .Bans}}<div class="li"><span>{{date .At}}</span><span>{{if .Applied}}бан{{else}}был бы бан{{end}} · {{.By}}</span><span class="mute grow">{{.Reason}}</span></div>{{end}}</div>
@@ -31,4 +41,5 @@
 <h2>История</h2>
 <div class="card rows">{{range .Rows}}{{template "row" .}}{{else}}<p class="mute">Записей нет (боты-краулеры хранятся только счётчиками).</p>{{end}}</div>
 {{end}}
-{{define "row"}}<div class="row"><span class="t mute">{{date .TS}}</span><span class="s">{{what .}}{{if .Status}} · {{.Status}}{{end}}</span><span class="u mute">{{botname .}}</span>{{with verdict .}}<span class="chip {{.Class}}">{{.Text}}</span>{{end}}</div>{{end}}
+{{define "row"}}<div class="row"><span class="t mute">{{date .TS}}</span><span class="s">{{what .}}{{if .Status}} · {{.Status}}{{end}}</span><span class="u mute">{{botname .}}</span>{{with verdict .}}<span class="chip {{.Class}}">{{.Text}}</span>{{end}}</div>{{with .Snap.Geo.String}}<p class="note">Страна и сеть: <a href="https://db-ip.com">IP Geolocation by DB-IP</a>.</p>{{end}}
+{{end}}

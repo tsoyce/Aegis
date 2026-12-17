@@ -1,5 +1,9 @@
 {{define "content"}}
-<h1>Сводка</h1>
+<header class="brand">
+  <img src="/static/mark-hex.svg" alt="" class="brand-mark">
+  <div><h1 class="brand-name">Aegis</h1><span class="brand-sub">группа TSOY</span></div>
+</header>
+<h2 class="sr-title">Сводка</h2>
 <div class="bento">
   {{range .Tiles}}
   <a class="tile{{if .Hot}} hot{{end}}"{{with .Href}} href="{{.}}"{{end}}>

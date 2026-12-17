@@ -1,13 +1,21 @@
 {{define "content"}}
 <h1>Баны</h1>
+{{with .Msg}}<p class="banner ok">{{.}}</p>{{end}}
 <h2>Действуют · {{len .Active}}</h2>
 <div class="card list">
-{{range .Active}}<a class="li" href="/ip/{{.IP}}"><span class="ip">{{.IP}}</span><span>{{left .Until}}</span><span class="chip {{if .Applied}}c-ban{{else}}c-w{{end}}">{{if .Applied}}бан{{else}}был бы{{end}} · {{.Score}}</span><span class="mute grow">{{.Reason}}</span></a>
+{{$csrf := .CSRF}}
+{{range .Active}}<div class="li">
+  {{if isnet .IP}}<span class="ip">{{.IP}}</span>{{else}}<a class="ip" href="/ip/{{.IP}}">{{.IP}}</a>{{end}}
+  <span>{{left .Until}}</span>
+  <span class="chip {{if .Applied}}c-ban{{else}}c-w{{end}}">{{if .Applied}}бан{{else}}был бы{{end}}{{if isnet .IP}} · подсеть{{else}} · {{.Score}}{{end}}</span>
+  <span class="mute grow">{{.Reason}}</span>
+  <form method="post" action="/bans/lift"><input type="hidden" name="csrf" value="{{$csrf}}"><input type="hidden" name="target" value="{{.IP}}"><button class="btn sm" title="Снять бан">Снять</button></form>
+</div>
 {{else}}<p class="mute">Никого.</p>{{end}}
 </div>
 <h2>Последние</h2>
 <div class="card list">
-{{range .Recent}}<a class="li" href="/ip/{{.IP}}"><span class="ip">{{.IP}}</span><span>{{date .At}}</span><span class="mute">{{.By}}{{if not .Lifted.IsZero}} · снят{{end}}</span><span class="mute grow">{{.Reason}}</span></a>
+{{range .Recent}}<div class="li">{{if isnet .IP}}<span class="ip">{{.IP}}</span>{{else}}<a class="ip" href="/ip/{{.IP}}">{{.IP}}</a>{{end}}<span>{{date .At}}</span><span class="mute">{{.By}}{{if not .Lifted.IsZero}} · снят{{end}}</span><span class="mute grow">{{.Reason}}</span></div>
 {{else}}<p class="mute">Банов ещё не было.</p>{{end}}
 </div>
 {{end}}

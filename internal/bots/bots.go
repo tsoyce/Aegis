@@ -49,11 +49,14 @@ var search = []Bot{
 var ai = []string{
 	"GPTBot", "ChatGPT-User", "OAI-SearchBot", "ClaudeBot", "Claude-User", "Claude-SearchBot",
 	"anthropic-ai", "CCBot", "PerplexityBot", "Perplexity-User", "Bytespider", "Amazonbot",
-	"meta-externalagent", "meta-externalfetcher", "FacebookBot", "cohere-ai", "Diffbot",
+	"meta-externalagent", "meta-externalfetcher", "meta-webindexer", "FacebookBot", "cohere-ai", "Diffbot",
 	"ImagesiftBot", "Omgilibot", "YouBot", "Timpibot", "AI2Bot", "Ai2Bot-Dolma", "Applebot-Extended",
 	"DeepSeekBot", "MistralAI-User", "PanguBot", "Kangaroo Bot", "img2dataset", "Scrapy",
 	"TikTokSpider", "Google-CloudVertexBot", "GoogleOther", "QualifiedBot", "iaskspider",
 }
+
+// AINames — ИИ-краулеры для правил nginx (v0.3).
+func AINames() []string { return append([]string(nil), ai...) }
 
 var preview = []string{
 	"TelegramBot", "WhatsApp", "vkShare", "Slackbot", "facebookexternalhit", "Twitterbot",

@@ -12,6 +12,9 @@ import (
 
 type rec struct{ scripts []string }
 
+func on() bool  { return true }
+func off() bool { return false }
+
 func (r *rec) run(s string) error { r.scripts = append(r.scripts, s); return nil }
 
 func TestPolicy(t *testing.T) {
@@ -27,7 +30,7 @@ func TestPolicy(t *testing.T) {
 func TestOwnerNeverBanned(t *testing.T) {
 	al, _ := allow.New([]string{"198.51.100.7", "2001:db8:1::/48"})
 	r := &rec{}
-	b := &Banner{Enforce: true, FW: &NFT{Table: "aegis", Run: r.run}, Allow: al}
+	b := &Banner{Enforce: on, FW: &NFT{Table: "aegis", Run: r.run}, Allow: al}
 	for _, s := range []string{"198.51.100.7", "2001:db8:1::5", "127.0.0.1", "::ffff:198.51.100.7"} {
 		ok, err := b.Ban(netip.MustParseAddr(s), time.Hour)
 		if ok || !errors.Is(err, ErrAllowed) {
@@ -42,13 +45,13 @@ func TestOwnerNeverBanned(t *testing.T) {
 func TestObserveModeDoesNotTouchFirewall(t *testing.T) {
 	al, _ := allow.New(nil)
 	r := &rec{}
-	b := &Banner{Enforce: false, FW: &NFT{Table: "aegis", Run: r.run}, Allow: al}
+	b := &Banner{Enforce: off, FW: &NFT{Table: "aegis", Run: r.run}, Allow: al}
 	ok, err := b.Ban(netip.MustParseAddr("192.0.2.1"), time.Hour)
 	if ok || err != nil || len(r.scripts) != 0 {
 		t.Fatalf("наблюдение тронуло фаервол: ok=%v err=%v %q", ok, err, r.scripts)
 	}
 	paused := true
-	b = &Banner{Enforce: true, FW: &NFT{Table: "aegis", Run: r.run}, Allow: al, Paused: func() bool { return paused }}
+	b = &Banner{Enforce: on, FW: &NFT{Table: "aegis", Run: r.run}, Allow: al, Paused: func() bool { return paused }}
 	if ok, _ := b.Ban(netip.MustParseAddr("192.0.2.1"), time.Hour); ok || len(r.scripts) != 0 {
 		t.Fatal("после panic бан всё равно поставлен")
 	}
@@ -83,5 +86,23 @@ func TestSetupScript(t *testing.T) {
 	n.Teardown()
 	if !strings.Contains(r.scripts[1], "delete table inet aegis") {
 		t.Fatal("panic не удаляет таблицу")
+	}
+}
+
+func TestBanNet(t *testing.T) {
+	al, _ := allow.New([]string{"198.51.100.7"})
+	r := &rec{}
+	b := &Banner{Enforce: on, FW: &NFT{Table: "aegis", Run: r.run}, Allow: al}
+	if _, err := b.BanNet(netip.MustParsePrefix("203.0.0.0/16"), time.Hour); err == nil {
+		t.Fatal("принята слишком широкая подсеть")
+	}
+	if _, err := b.BanNet(netip.MustParsePrefix("198.51.100.0/24"), time.Hour); !errors.Is(err, ErrAllowed) {
+		t.Fatalf("подсеть со своим адресом: %v", err)
+	}
+	if ok, err := b.BanNet(netip.MustParsePrefix("203.0.113.9/24"), time.Hour); !ok || err != nil {
+		t.Fatalf("обычная /24: %v %v", ok, err)
+	}
+	if len(r.scripts) != 1 || !strings.Contains(r.scripts[0], "net4 { 203.0.113.0/24 timeout 3600s }") {
+		t.Fatalf("скрипт: %q", r.scripts)
 	}
 }

@@ -1,0 +1,33 @@
+{{define "content"}}
+<h1>Режим</h1>
+{{with .Msg}}<p class="banner ok">{{.}}</p>{{end}}
+<div class="modecard card">
+  <div class="modestate {{if .Enforcing}}on{{end}}">
+    <span class="k">Сейчас</span>
+    <span class="v">{{if .Enforcing}}Баны включены{{else if .Paused}}Пауза после panic{{else}}Наблюдение{{end}}</span>
+    <span class="d">{{if .Enforcing}}Нарушители попадают в фаервол на срок по лестнице.{{else}}Aegis записывает, кого забанил бы, и ничего не ставит в фаервол.{{end}}</span>
+  </div>
+  {{if .Paused}}
+  <form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn pri" name="do" value="resume">Снять паузу</button></form>
+  {{else if .Enforcing}}
+  <form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn" name="do" value="observe">Выключить баны</button></form>
+  <p class="note">Выключение сразу снимает все правила Aegis. Записи о банах остаются.</p>
+  {{else}}
+  <ul class="checks">
+    <li class="{{if .Own}}ok{{else}}bad{{end}}">Твой адрес {{.Viewer}} {{if .Own}}в белом списке ({{.Why}}){{else}}НЕ в белом списке: включать баны нельзя{{end}}</li>
+    <li>За сутки было бы {{.Day}} банов, сейчас действовало бы {{.Would}}</li>
+    <li>Сроки: {{range $i, $d := .Steps}}{{if $i}} → {{end}}{{dur $d}}{{end}}. Все баны истекают сами</li>
+    <li>Записи «был бы бан» из наблюдения в фаервол не попадут, только новые решения</li>
+  </ul>
+  <form method="post" class="confirm">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <label><input type="checkbox" name="confirm" {{if not .Own}}disabled{{end}}> Понимаю: Aegis начнёт банить по-настоящему</label>
+    <button class="btn pri" name="do" value="enforce" {{if not .Own}}disabled{{end}}>Включить баны</button>
+  </form>
+  <p class="note">Аварийно с сервера: <code>aegis panic</code> снимает всё за доли секунды.</p>
+  {{end}}
+</div>
+<h2>Белый список · никогда не банятся</h2>
+<div class="card list">{{range .Allow}}<div class="li"><span class="ip">{{.}}</span></div>{{end}}</div>
+<p class="note">Пороги счёта: наблюдать от {{.T.Watch}}, бан от {{.T.Ban}}. Добавить адрес: карточка адреса → «В белый список» или <code>aegis allow IP</code>.</p>
+{{end}}

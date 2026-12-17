@@ -20,6 +20,8 @@ import (
 	"github.com/tsoyce/aegis/internal/bots"
 	"github.com/tsoyce/aegis/internal/config"
 	"github.com/tsoyce/aegis/internal/event"
+	"github.com/tsoyce/aegis/internal/geo"
+	"github.com/tsoyce/aegis/internal/learn"
 	"github.com/tsoyce/aegis/internal/notify"
 	"github.com/tsoyce/aegis/internal/score"
 	"github.com/tsoyce/aegis/internal/store"
@@ -33,24 +35,33 @@ type Engine struct {
 	Store    *store.Store
 	Verifier *bots.Verifier
 	Notify   *notify.Telegram
+	Hooks    *notify.Webhooks
+	Geo      *geo.DB        // v0.3: nil, если гео выключено
+	Learn    *learn.Learner // v0.5: слой «Опыт»; выключен — ничего не делает
+	geoBusy  atomic.Bool
 	Policy   ban.Policy
 	Now      func() time.Time
 
 	In   chan event.Event
 	Feed *Feed
 
-	mu       sync.Mutex // Scorer, banned
-	banned   map[netip.Addr]time.Time
-	verify   chan verifyJob
-	verified chan verifyResult
-	pending  map[netip.Addr]bool
+	mu        sync.Mutex // Scorer, banned, bannedNet, crowd
+	banned    map[netip.Addr]time.Time
+	bannedNet map[netip.Prefix]time.Time
+	crowd     map[netip.Prefix]map[netip.Addr]time.Time
+	verify    chan verifyJob
+	verified  chan verifyResult
+	pending   map[netip.Addr]bool
 
 	rows  []store.Row
 	roll  map[store.Rollup]int
 	dirty map[netip.Addr]int // адрес → новых хитов с последней записи профиля
 	quiet map[string]bool
 
+	enforce atomic.Bool // боевой режим; меняется из панели и CLI на ходу
+
 	Events  atomic.Int64 // всего событий с запуска
+	sens    sensors
 	Started time.Time
 }
 
@@ -87,7 +98,8 @@ func New(cfg config.Config, st *store.Store, fw ban.Firewall) (*Engine, error) {
 	e := &Engine{
 		Cfg: cfg, Scorer: sc, Allow: al, Store: st, Verifier: bots.NewVerifier(), Policy: pol,
 		Now: time.Now, In: make(chan event.Event, 8192), Feed: NewFeed(),
-		banned: map[netip.Addr]time.Time{}, verify: make(chan verifyJob, 256),
+		banned: map[netip.Addr]time.Time{}, bannedNet: map[netip.Prefix]time.Time{},
+		crowd: map[netip.Prefix]map[netip.Addr]time.Time{}, verify: make(chan verifyJob, 256),
 		verified: make(chan verifyResult, 256), pending: map[netip.Addr]bool{},
 		roll: map[store.Rollup]int{}, dirty: map[netip.Addr]int{}, quiet: map[string]bool{},
 		Notify: &notify.Telegram{Token: cfg.Telegram.Token, ChatID: cfg.Telegram.ChatID, Every: cfg.Telegram.Every.Duration},
@@ -95,7 +107,51 @@ func New(cfg config.Config, st *store.Store, fw ban.Firewall) (*Engine, error) {
 	for _, k := range cfg.Telegram.QuietKeys {
 		e.quiet[k] = true
 	}
-	e.Banner = &ban.Banner{Enforce: cfg.Enforce(), FW: fw, Allow: al, Paused: e.Paused}
+	if cfg.Geo.Enabled {
+		e.Geo = geo.Open(e.GeoDir())
+		e.Scorer.Geo = func(ip netip.Addr) (string, bool) {
+			i := e.Geo.Lookup(ip)
+			return i.String(), i.DC
+		}
+	}
+	e.Learn = learn.New(cfg.Learn)
+	e.Learn.Store = st
+	e.Learn.Safe = al.Allowed
+	if e.Geo != nil {
+		e.Learn.Geo = func(ip netip.Addr) (uint, bool) {
+			i := e.Geo.Lookup(ip)
+			return i.ASN, i.DC
+		}
+	}
+	if st != nil {
+		e.Learn.Tenured = func(now time.Time) map[string]bool {
+			m, _ := st.Tenured(now.Add(-7*24*time.Hour), now.Add(-24*time.Hour))
+			return m
+		}
+	}
+	if cfg.Learn.Enabled {
+		if err := e.Learn.Load(time.Now()); err != nil {
+			log.Printf("опыт: загрузка: %v", err)
+		}
+	}
+	e.Hooks = &notify.Webhooks{}
+	for _, h := range cfg.Webhook {
+		hk := notify.Hook{URL: h.URL, Secret: h.Secret, Events: map[string]bool{}}
+		for _, ev := range h.Events {
+			hk.Events[ev] = true
+		}
+		e.Hooks.Hooks = append(e.Hooks.Hooks, hk)
+	}
+	// v0.3: режим, выбранный в панели или `aegis mode`, хранится в data_dir
+	// и важнее строки mode в конфиге (конфиг в /etc агенту не записать).
+	if m, err := os.ReadFile(e.modeFile()); err == nil {
+		if v := strings.TrimSpace(string(m)); v == "observe" || v == "enforce" {
+			cfg.Mode = v
+			e.Cfg.Mode = v
+		}
+	}
+	e.enforce.Store(cfg.Enforce())
+	e.Banner = &ban.Banner{Enforce: e.enforce.Load, FW: fw, Allow: al, Paused: e.Paused}
 	return e, nil
 }
 
@@ -108,16 +164,64 @@ func (e *Engine) Paused() bool {
 }
 
 // Enforcing — баны ставятся на самом деле.
-func (e *Engine) Enforcing() bool { return e.Cfg.Enforce() && e.Banner.FW != nil && !e.Paused() }
+func (e *Engine) Enforcing() bool { return e.enforce.Load() && e.Banner.FW != nil && !e.Paused() }
+
+// Mode — observe или enforce.
+func (e *Engine) Mode() string {
+	if e.enforce.Load() {
+		return "enforce"
+	}
+	return "observe"
+}
+
+func (e *Engine) modeFile() string { return filepath.Join(e.Cfg.DataDir, "mode") }
+
+// SetMode переключает режим на ходу и запоминает выбор.
+// В боевой режим попадают только новые решения: записи «был бы бан»,
+// сделанные в наблюдении, в фаервол не переносятся.
+func (e *Engine) SetMode(mode string) error {
+	if mode != "observe" && mode != "enforce" {
+		return fmt.Errorf("режим %q: нужно observe или enforce", mode)
+	}
+	if mode == "enforce" && e.Banner.FW == nil {
+		return fmt.Errorf("нет фаервола: баны ставить нечем")
+	}
+	os.MkdirAll(e.Cfg.DataDir, 0o700)
+	if err := os.WriteFile(e.modeFile(), []byte(mode+"\n"), 0o600); err != nil {
+		return err
+	}
+	if mode == "observe" {
+		e.enforce.Store(false)
+		if e.Banner.FW != nil {
+			return e.Banner.FW.Teardown()
+		}
+		return nil
+	}
+	// Забыть «был бы бан» из наблюдения, оставить только настоящие баны.
+	e.mu.Lock()
+	e.banned = map[netip.Addr]time.Time{}
+	e.bannedNet = map[netip.Prefix]time.Time{}
+	e.mu.Unlock()
+	e.enforce.Store(true)
+	return e.Setup()
+}
 
 // Setup создаёт таблицу nft и восстанавливает действующие баны.
 func (e *Engine) Setup() error {
 	now := e.Now()
 	if e.Store != nil {
 		bs, _ := e.Store.Bans(now, true, 100000)
+		enf := e.enforce.Load()
 		e.mu.Lock()
 		for _, b := range bs {
-			if a, err := netip.ParseAddr(b.IP); err == nil && b.Until.After(e.banned[a]) {
+			if enf && !b.Applied {
+				continue // «был бы бан» из наблюдения в фаервол не переносим
+			}
+			if p, err := netip.ParsePrefix(b.IP); err == nil {
+				if b.Until.After(e.bannedNet[p]) {
+					e.bannedNet[p] = b.Until
+				}
+			} else if a, err := netip.ParseAddr(b.IP); err == nil && b.Until.After(e.banned[a]) {
 				e.banned[a] = b.Until
 			}
 		}
@@ -134,7 +238,18 @@ func (e *Engine) Setup() error {
 	for ip, u := range e.banned {
 		restore[ip] = u
 	}
+	restoreNet := make(map[netip.Prefix]time.Time, len(e.bannedNet))
+	for p, u := range e.bannedNet {
+		restoreNet[p] = u
+	}
 	e.mu.Unlock()
+	for p, until := range restoreNet {
+		if ttl := until.Sub(now); ttl > time.Second {
+			if _, err := e.Banner.BanNet(p, ttl); err != nil {
+				log.Printf("восстановление бана %s: %v", p, err)
+			}
+		}
+	}
 	for ip, until := range restore {
 		if ttl := until.Sub(now); ttl > time.Second {
 			if _, err := e.Banner.Ban(ip, ttl); err != nil {
@@ -152,9 +267,13 @@ func (e *Engine) Run(ctx context.Context) {
 		go e.verifier(ctx)
 	}
 	go e.Notify.Run(ctx)
+	e.Hooks.Start(ctx)
+	go e.weeklyLoop(ctx)
 	flush := time.NewTicker(time.Second)
 	profiles := time.NewTicker(30 * time.Second)
 	hourly := time.NewTicker(time.Hour)
+	learnT := time.NewTicker(time.Minute)
+	defer learnT.Stop()
 	defer flush.Stop()
 	defer profiles.Stop()
 	defer hourly.Stop()
@@ -178,6 +297,15 @@ func (e *Engine) Run(ctx context.Context) {
 			e.flushProfiles()
 		case <-hourly.C:
 			e.housekeep()
+		case <-learnT.C:
+			// v0.5: ночной сон опыта — в своей горутине, движок не ждёт.
+			if e.Learn.Due(e.Now()) {
+				go func() {
+					st := e.Learn.Sleep(e.Now())
+					log.Printf("опыт: сон — модель %d, меток %d (плохих %d, хороших %d), голосов %d, признаков %d, действует %d, за %s",
+						st.Model, st.Labels, st.Bad, st.Good, st.Voters, st.Features, st.Active, st.Took.Round(time.Millisecond))
+				}()
+			}
 		}
 	}
 }
@@ -185,6 +313,8 @@ func (e *Engine) Run(ctx context.Context) {
 // Handle обрабатывает одно событие (вызывается из Run и из тестов).
 func (e *Engine) Handle(ev event.Event) {
 	e.Events.Add(1)
+	// Время поступления, а не время из лога: датчик жив, если что-то несёт.
+	e.sens.of(ev.Source).last.Store(time.Now().UnixMilli())
 	if !ev.IP.IsValid() {
 		return
 	}
@@ -206,6 +336,15 @@ func (e *Engine) Handle(ev event.Event) {
 
 	if ev.Kind == event.SSHAccepted {
 		e.login(ev, own)
+	}
+	// v0.5: опыт — в тени: считает «добавил бы», в счёт не идёт.
+	e.Learn.Observe(ev, own, sc)
+	if st != nil && sc > 0 {
+		for _, k := range hardReasons {
+			if st.Has(k) {
+				e.Learn.Label(ev.IP, true, 1, "rule:"+k, now)
+			}
+		}
 	}
 
 	b := bots.Bot{}
@@ -233,6 +372,10 @@ func (e *Engine) Handle(ev event.Event) {
 	e.record(ev, b, st, int(sc+0.5))
 }
 
+// hardReasons — причины, которые сами по себе доказывают злой умысел:
+// метки «плохой» для опыта с силой 1.
+var hardReasons = []string{"ssh_root", "scan", "fake_bot", "app_signup_bot", "app_blocked"}
+
 func (e *Engine) record(ev event.Event, b bots.Bot, st *score.State, sc int) {
 	bucket := ""
 	if ev.Source == event.SourceWeb {
@@ -243,6 +386,10 @@ func (e *Engine) record(ev event.Event, b bots.Bot, st *score.State, sc int) {
 	}
 	h := ev.Time.Truncate(time.Hour)
 	e.roll[store.Rollup{Hour: h, Source: string(ev.Source), Kind: string(ev.Kind), Bucket: bucket}]++
+	// v0.3: боты по сайтам — для экрана «Боты» и правил nginx.
+	if ev.Source == event.SourceWeb && b.Kind != bots.Human && b.Name != "" {
+		e.roll[store.Rollup{Hour: h, Source: "bot", Kind: b.Name, Bucket: ev.Site}]++
+	}
 
 	// Сырьё ботов (поисковики, ИИ, превью) не пишем: их считают свёртки.
 	if !e.Cfg.Store.RawBots && sc == 0 && (b.Kind == bots.Search || b.Kind == bots.AI || b.Kind == bots.Preview) {
@@ -259,7 +406,13 @@ func (e *Engine) login(ev event.Event, own bool) {
 	if e.Store == nil {
 		return
 	}
+	if ev.Method == "publickey" {
+		e.Learn.Label(ev.IP, false, 1, "ssh_key", ev.Time)
+	}
 	isNew := e.Store.Login(ev.User, ev.IP.String(), ev.Time)
+	if isNew {
+		e.hook("ssh_login", map[string]any{"user": ev.User, "ip": ev.IP.String(), "method": ev.Method, "key": ev.Key, "own": own})
+	}
 	if ev.User != "root" && !(ev.Method == "password") {
 		return
 	}
@@ -311,7 +464,80 @@ func (e *Engine) decide(st *score.State, now time.Time, sc float64) {
 	if applied {
 		verb = "бан"
 	}
+	// Опыт в v0.5 в счёт не входит: его доля в решении — 0.
+	e.Learn.Banned(ip, 0, now)
 	e.Notify.Digest(fmt.Sprintf("%s %s на %s: %s", verb, ip, human(ttl), first(parts)))
+	e.hook("ban", map[string]any{"ip": ip.String(), "ttl_s": int(ttl.Seconds()), "score": int(sc + 0.5), "reason": reason, "applied": applied})
+	e.crowdAdd(ip, now)
+}
+
+// crowdAdd — учёт забаненных адресов по подсетям. v0.3: в SSO нашлись боты,
+// которые каждый раз приходят с нового адреса одной хостинговой /24, —
+// бан по одному адресу против них бесполезен.
+func (e *Engine) crowdAdd(ip netip.Addr, now time.Time) {
+	n := e.Cfg.Ban.Crowd
+	if n <= 0 {
+		return
+	}
+	p, _ := ip.Prefix(netBits(ip))
+	win := e.Cfg.Ban.CrowdWindow.Duration
+	e.mu.Lock()
+	m := e.crowd[p]
+	if m == nil {
+		m = map[netip.Addr]time.Time{}
+		e.crowd[p] = m
+	}
+	m[ip] = now
+	var ips []string
+	for a, t := range m {
+		if now.Sub(t) > win {
+			delete(m, a)
+			continue
+		}
+		ips = append(ips, a.String())
+	}
+	until, banned := e.bannedNet[p]
+	e.mu.Unlock()
+	if len(ips) < n || (banned && until.After(now)) {
+		return
+	}
+	sort.Strings(ips)
+	e.decideNet(p, now, fmt.Sprintf("из подсети забанено %d адресов за %s: %s", len(ips), human(win), strings.Join(ips, ", ")))
+}
+
+func netBits(ip netip.Addr) int {
+	if ip.Is4() {
+		return 24
+	}
+	return 48
+}
+
+func (e *Engine) decideNet(p netip.Prefix, now time.Time, reason string) {
+	prev := 0
+	if e.Store != nil {
+		prev = e.Store.BanCount(p.String(), now.Add(-e.Policy.Memory))
+	}
+	ttl := e.Policy.Next(prev)
+	applied, err := e.Banner.BanNet(p, ttl)
+	e.mu.Lock()
+	if err != nil {
+		// Подсеть задевает свой адрес: не пытаться снова до конца окна.
+		e.bannedNet[p] = now.Add(e.Cfg.Ban.CrowdWindow.Duration)
+		e.mu.Unlock()
+		log.Printf("бан подсети %s: %v", p, err)
+		return
+	}
+	e.bannedNet[p] = now.Add(ttl)
+	e.mu.Unlock()
+	if e.Store != nil {
+		e.Store.AddBan(store.Ban{IP: p.String(), At: now, Until: now.Add(ttl), Score: 100, Reason: reason, Applied: applied, By: "auto"})
+	}
+	verb := "был бы бан"
+	if applied {
+		verb = "бан"
+	}
+	e.Notify.Digest(fmt.Sprintf("%s подсети %s на %s: %s", verb, p, human(ttl), reason))
+	e.hook("ban_net", map[string]any{"net": p.String(), "ttl_s": int(ttl.Seconds()), "reason": reason, "applied": applied})
 }
 
 func first(xs []string) string {
@@ -355,6 +581,7 @@ func (e *Engine) applyVerdict(r verifyResult) {
 		e.mu.Lock()
 		e.Scorer.GenuineBot(r.ip, now)
 		e.mu.Unlock()
+		e.Learn.Label(r.ip, false, 0.8, "bot_ok", now)
 	case bots.Fake:
 		if own, _ := e.Allow.Allowed(r.ip); own {
 			return
@@ -363,6 +590,7 @@ func (e *Engine) applyVerdict(r verifyResult) {
 		st := e.Scorer.FakeBot(r.ip, now, r.bot.Name, r.host)
 		sc := e.Scorer.Score(st, now)
 		e.mu.Unlock()
+		e.Learn.Label(r.ip, true, 1, "rule:fake_bot", now)
 		if e.Scorer.Level(sc) == score.Ban {
 			e.decide(st, now, sc)
 		}
@@ -376,6 +604,9 @@ func (e *Engine) Pending() []store.Row { return e.rows }
 func (e *Engine) Flush() { e.flush() }
 
 func (e *Engine) flush() {
+	if err := e.Learn.Flush(); err != nil {
+		log.Printf("опыт: запись: %v", err)
+	}
 	if e.Store == nil || (len(e.rows) == 0 && len(e.roll) == 0) {
 		e.rows = e.rows[:0]
 		return
@@ -422,13 +653,55 @@ func (e *Engine) flushProfiles() {
 	}
 }
 
+// GeoDir — где лежат базы гео.
+func (e *Engine) GeoDir() string { return filepath.Join(e.Cfg.DataDir, "geo") }
+
+// geoRefresh — v0.3: свежие базы раз в месяц, в фоне; подхват файлов,
+// положенных `aegis geo-update`.
+func (e *Engine) geoRefresh() {
+	if e.Geo == nil || !e.geoBusy.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer e.geoBusy.Store(false)
+		if e.Cfg.Geo.Update && geo.Stale(e.GeoDir(), time.Now()) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			if err := geo.Update(ctx, e.GeoDir(), e.Cfg.Geo.URL, time.Now()); err != nil {
+				log.Printf("гео: обновление баз: %v", err)
+				return
+			}
+			log.Printf("гео: базы обновлены")
+		}
+		if err := e.Geo.ReloadIfChanged(); err != nil {
+			log.Printf("гео: %v", err)
+		}
+	}()
+}
+
 func (e *Engine) housekeep() {
 	now := e.Now()
+	e.geoRefresh()
 	e.mu.Lock()
 	e.Scorer.Prune(now, false)
 	for ip, u := range e.banned {
 		if u.Before(now) {
 			delete(e.banned, ip)
+		}
+	}
+	for p, u := range e.bannedNet {
+		if u.Before(now) {
+			delete(e.bannedNet, p)
+		}
+	}
+	for p, m := range e.crowd {
+		for a, t := range m {
+			if now.Sub(t) > e.Cfg.Ban.CrowdWindow.Duration {
+				delete(m, a)
+			}
+		}
+		if len(m) == 0 {
+			delete(e.crowd, p)
 		}
 	}
 	e.mu.Unlock()
@@ -448,12 +721,17 @@ type Snapshot struct {
 	BotOK   bots.Verdict
 	Hits    int
 	Banned  time.Time
+	Net     string // забанен вместе с подсетью
 	Own     string
+	Geo     geo.Info
+	Learn   learn.Assessment // v0.5: что добавил бы опыт (тень)
 }
 
 func (e *Engine) IPSnapshot(ip netip.Addr) Snapshot {
 	now := e.Now()
 	var s Snapshot
+	s.Geo = e.Geo.Lookup(ip)
+	s.Learn = e.Learn.Explain(ip, now)
 	if ok, why := e.Allow.Allowed(ip); ok {
 		s.Own = why
 	}
@@ -461,6 +739,11 @@ func (e *Engine) IPSnapshot(ip netip.Addr) Snapshot {
 	defer e.mu.Unlock()
 	if u, ok := e.banned[ip]; ok && u.After(now) {
 		s.Banned = u
+	}
+	for p, u := range e.bannedNet {
+		if p.Contains(ip) && u.After(now) && u.After(s.Banned) {
+			s.Banned, s.Net = u, p.String()
+		}
 	}
 	st := e.Scorer.Get(ip)
 	if st == nil {
@@ -486,11 +769,51 @@ func (e *Engine) ManualBan(ip netip.Addr, ttl time.Duration, note string) (bool,
 	e.mu.Lock()
 	e.banned[ip] = now.Add(ttl)
 	e.mu.Unlock()
+	e.Learn.Label(ip, true, 1, "manual", now)
 	if note == "" {
 		note = "вручную"
 	}
 	_, err = e.Store.AddBan(store.Ban{IP: ip.String(), At: now, Until: now.Add(ttl), Reason: note, Applied: applied, By: "manual"})
 	return applied, err
+}
+
+// ManualBanNet — бан подсети вручную.
+func (e *Engine) ManualBanNet(p netip.Prefix, ttl time.Duration, note string) (bool, error) {
+	now := e.Now()
+	p = p.Masked()
+	if ttl <= 0 {
+		ttl = e.Policy.Next(e.Store.BanCount(p.String(), now.Add(-e.Policy.Memory)))
+	}
+	applied, err := e.Banner.BanNet(p, ttl)
+	if err != nil {
+		return false, err
+	}
+	e.mu.Lock()
+	e.bannedNet[p] = now.Add(ttl)
+	e.mu.Unlock()
+	if note == "" {
+		note = "вручную"
+	}
+	_, err = e.Store.AddBan(store.Ban{IP: p.String(), At: now, Until: now.Add(ttl), Reason: note, Applied: applied, By: "manual"})
+	return applied, err
+}
+
+// Lift снимает бан адреса или подсети по записи из списка банов.
+func (e *Engine) Lift(target string) error {
+	if p, err := netip.ParsePrefix(target); err == nil {
+		e.mu.Lock()
+		delete(e.bannedNet, p)
+		e.mu.Unlock()
+		if err := e.Banner.UnbanNet(p); err != nil && e.Enforcing() {
+			return err
+		}
+		return e.Store.LiftBan(p.String(), e.Now())
+	}
+	a, err := netip.ParseAddr(target)
+	if err != nil {
+		return fmt.Errorf("%q — не адрес и не подсеть", target)
+	}
+	return e.Unban(a.Unmap())
 }
 
 // Unban снимает бан и сбрасывает счёт.
@@ -500,6 +823,8 @@ func (e *Engine) Unban(ip netip.Addr) error {
 	delete(e.banned, ip)
 	e.Scorer.Reset(ip)
 	e.mu.Unlock()
+	// Снятый руками бан — ошибка правил или опыта: адрес свой.
+	e.Learn.Label(ip, false, 1, "unban", now)
 	if err := e.Banner.Unban(ip); err != nil && e.Enforcing() {
 		return err
 	}
@@ -520,6 +845,7 @@ func (e *Engine) AddAllow(cidr, note string) error {
 	}
 	e.Allow.Add(p.String(), note)
 	if p.IsSingleIP() {
+		e.Learn.Label(p.Addr(), false, 1, "allow", e.Now())
 		e.Unban(p.Addr())
 	}
 	if e.Enforcing() {
@@ -541,6 +867,26 @@ func Panic(cfg config.Config, fw ban.Firewall) error {
 }
 
 // Resume снимает паузу и заново ставит таблицу и баны.
+// hook — событие во вебхуки, если они настроены.
+func (e *Engine) hook(typ string, data map[string]any) {
+	if e.Hooks != nil {
+		e.Hooks.Send(typ, data)
+	}
+}
+
+// Audit — v0.3: что сделал человек (панель, командная строка). Журнал
+// действий не чистится по сроку событий: он маленький и нужен для разбора.
+func (e *Engine) Audit(who, action, target, note string) {
+	if who == "" {
+		who = "?"
+	}
+	log.Printf("действие: %s — %s %s: %s", who, action, target, note)
+	if err := e.Store.AddAudit(store.AuditRow{At: time.Now(), Who: who, Action: action, Target: target, Note: note}); err != nil {
+		log.Printf("журнал действий: %v", err)
+	}
+	e.hook("audit", map[string]any{"who": who, "action": action, "target": target, "note": note})
+}
+
 func (e *Engine) Resume() error {
 	os.Remove(e.PanicFile())
 	return e.Setup()
@@ -553,6 +899,11 @@ func (e *Engine) ActiveBans() int {
 	defer e.mu.Unlock()
 	n := 0
 	for _, u := range e.banned {
+		if u.After(now) {
+			n++
+		}
+	}
+	for _, u := range e.bannedNet {
 		if u.After(now) {
 			n++
 		}

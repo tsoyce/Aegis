@@ -30,6 +30,8 @@ type Weights struct {
 	AppLoginFail   float64 `toml:"app_login_fail"`
 	AppSignupBot   float64 `toml:"app_signup_bot"`
 	AppBlocked     float64 `toml:"app_blocked"`
+	// v0.3: адрес из сети хостинга — добавка к первой же плохой причине.
+	DataCenter float64 `toml:"data_center"`
 }
 
 func DefaultWeights() Weights {
@@ -39,7 +41,10 @@ func DefaultWeights() Weights {
 		// (отвечает 200, fail2ban не видит): ~20 запросов подряд — бан.
 		XMLRPC: 5, WPLogin: 4,
 		// События сайтов по API: 15 неудачных входов подряд — бан на сервере.
-		AppLoginFail: 6, AppSignupBot: 30, AppBlocked: 50}
+		AppLoginFail: 6, AppSignupBot: 30, AppBlocked: 50,
+		// Сам по себе дата-центр не повод: только усиливает плохое поведение
+		// (перебор root по SSH из облака — бан на пятой попытке, а не шестой).
+		DataCenter: 10}
 }
 
 // Thresholds — пороги уровня.
@@ -93,6 +98,7 @@ type State struct {
 	rateHit time.Time
 	win404  time.Time
 	n404    int
+	geoDone bool
 }
 
 // Scorer держит состояния адресов. Не потокобезопасен: им владеет движок.
@@ -104,6 +110,8 @@ type Scorer struct {
 	RateMin  int      // запросов в минуту с одного адреса, выше — причина
 	Max404   int      // 404 за 10 минут, выше — причина
 	MaxIPs   int      // предел адресов в памяти
+	// Geo — v0.3: сеть адреса: подпись и «хостинг ли». nil — без гео.
+	Geo func(netip.Addr) (org string, hosting bool)
 
 	ips map[netip.Addr]*State
 }
@@ -125,6 +133,9 @@ var DefaultScanner = []string{
 	"/owa/auth", "/ecp/", "/remote/fgt_lang", "/geoserver/", "/solr/", "/druid/", "/console/",
 	"/setup.cgi", "/GponForm", "/autodiscover/", "/telescope/requests", "/_ignition/",
 }
+
+// Has — есть ли у адреса причина key (v0.5: жёсткие причины — метки опыта).
+func (st *State) Has(key string) bool { _, ok := st.reasons[key]; return ok }
 
 // Get — состояние адреса (nil, если не видели).
 func (s *Scorer) Get(ip netip.Addr) *State { return s.ips[ip] }
@@ -259,6 +270,7 @@ func (s *Scorer) GenuineBot(ip netip.Addr, t time.Time) {
 	st.BotOK = bots.Genuine
 	delete(st.reasons, "rate")
 	delete(st.reasons, "404")
+	delete(st.reasons, "dc") // поисковики живут в облаках Google и Microsoft
 }
 
 func (s *Scorer) add(st *State, t time.Time, key, text string, pts float64) {
@@ -273,6 +285,14 @@ func (s *Scorer) add(st *State, t time.Time, key, text string, pts float64) {
 	a.points = s.decay(a.points, a.at, t) + pts
 	a.at, a.text = t, text
 	a.count++
+	if !st.geoDone && s.Geo != nil && key != "dc" {
+		st.geoDone = true
+		if st.BotOK != bots.Genuine {
+			if org, dc := s.Geo(st.IP); dc {
+				s.add(st, t, "dc", "сеть хостинга: "+org, s.W.DataCenter)
+			}
+		}
+	}
 }
 
 func (s *Scorer) decay(p float64, from, to time.Time) float64 {

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 
 type fw struct {
 	bans     map[netip.Addr]time.Duration
+	nets     map[netip.Prefix]time.Duration
 	setups   int
 	teardown int
 }
@@ -22,7 +24,15 @@ type fw struct {
 func (f *fw) Setup([]netip.Prefix) error                 { f.setups++; return nil }
 func (f *fw) Ban(ip netip.Addr, ttl time.Duration) error { f.bans[ip] = ttl; return nil }
 func (f *fw) Unban(ip netip.Addr) error                  { delete(f.bans, ip); return nil }
-func (f *fw) Teardown() error                            { f.teardown++; f.bans = map[netip.Addr]time.Duration{}; return nil }
+func (f *fw) BanNet(p netip.Prefix, ttl time.Duration) error {
+	if f.nets == nil {
+		f.nets = map[netip.Prefix]time.Duration{}
+	}
+	f.nets[p] = ttl
+	return nil
+}
+func (f *fw) UnbanNet(p netip.Prefix) error { delete(f.nets, p); return nil }
+func (f *fw) Teardown() error               { f.teardown++; f.bans = map[netip.Addr]time.Duration{}; return nil }
 
 var t0 = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
@@ -156,9 +166,14 @@ func TestPanicStopsBans(t *testing.T) {
 
 func TestBotsNotStoredRaw(t *testing.T) {
 	e, _, st := newEngine(t, "observe")
-	e.Handle(event.Event{Time: t0, Source: event.SourceWeb, Kind: event.WebHit, IP: netip.MustParseAddr("203.0.113.7"), Path: "/", Status: 200, UA: "meta-externalagent/1.1"})
-	e.Handle(event.Event{Time: t0, Source: event.SourceWeb, Kind: event.WebHit, IP: netip.MustParseAddr("203.0.113.8"), Path: "/", Status: 200, UA: "Mozilla/5.0 Safari"})
+	e.Handle(event.Event{Time: t0, Source: event.SourceWeb, Kind: event.WebHit, IP: netip.MustParseAddr("203.0.113.7"), Path: "/", Status: 200, UA: "meta-externalagent/1.1", Site: "example.com"})
+	e.Handle(event.Event{Time: t0, Source: event.SourceWeb, Kind: event.WebHit, IP: netip.MustParseAddr("203.0.113.8"), Path: "/", Status: 200, UA: "Mozilla/5.0 Safari", Site: "example.com"})
 	e.flush()
+	// v0.3: боты по сайтам — для экрана «Боты»; люди туда не попадают.
+	hits, _ := st.BotHits(t0.Add(-time.Hour))
+	if len(hits) != 1 || hits[0] != (store.BotHit{Site: "example.com", Bot: "meta-externalagent", N: 1}) {
+		t.Fatalf("боты по сайтам: %+v", hits)
+	}
 	rows, _, _ := st.Recent(store.Filter{})
 	if len(rows) != 1 || rows[0].IP != "203.0.113.8" {
 		t.Fatalf("сырьё: %+v", rows)
@@ -169,3 +184,108 @@ func TestBotsNotStoredRaw(t *testing.T) {
 }
 
 var _ ban.Firewall = (*fw)(nil)
+
+func TestSetMode(t *testing.T) {
+	e, f, st := newEngine(t, "observe")
+	brute(e, "203.0.113.40", 10, t0) // «был бы бан»
+	if err := e.SetMode("enforce"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.bans) != 0 {
+		t.Fatalf("запись наблюдения ушла в фаервол: %v", f.bans)
+	}
+	brute(e, "203.0.113.41", 10, t0.Add(time.Minute))
+	if _, ok := f.bans[netip.MustParseAddr("203.0.113.41")]; !ok {
+		t.Fatal("после включения новые нарушители не банятся")
+	}
+	// Режим переживает перезапуск: читается из data_dir, а не из конфига.
+	e2, err := New(e.Cfg, st, f)
+	if err != nil || e2.Mode() != "enforce" {
+		t.Fatalf("режим после перезапуска: %v %s", err, e2.Mode())
+	}
+	if err := e.SetMode("observe"); err != nil || f.teardown == 0 {
+		t.Fatal("выключение не сняло таблицу")
+	}
+	brute(e, "203.0.113.42", 10, t0.Add(2*time.Minute))
+	if _, ok := f.bans[netip.MustParseAddr("203.0.113.42")]; ok {
+		t.Fatal("в наблюдении поставлен бан")
+	}
+	if e.SetMode("chaos") == nil {
+		t.Fatal("принят неизвестный режим")
+	}
+}
+
+func TestCrowdBansSubnet(t *testing.T) {
+	e, f, st := newEngine(t, "enforce")
+	brute(e, "203.0.113.50", 6, t0)
+	brute(e, "203.0.113.51", 6, t0.Add(time.Minute))
+	if len(f.nets) != 0 {
+		t.Fatal("подсеть забанена после двух адресов")
+	}
+	brute(e, "203.0.113.52", 6, t0.Add(2*time.Minute))
+	p := netip.MustParsePrefix("203.0.113.0/24")
+	if f.nets[p] != 10*time.Minute {
+		t.Fatalf("третий адрес из /24 — бан подсети: %v", f.nets)
+	}
+	if e.IPSnapshot(netip.MustParseAddr("203.0.113.99")).Net != p.String() {
+		t.Fatal("соседний адрес не видит бан подсети")
+	}
+	if err := e.Lift(p.String()); err != nil || len(f.nets) != 0 {
+		t.Fatalf("снятие бана подсети: %v %v", err, f.nets)
+	}
+	bs, _ := st.Bans(t0, false, 10)
+	found := false
+	for _, b := range bs {
+		if b.IP == p.String() && strings.Contains(b.Reason, "203.0.113.52") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("нет записи бана подсети: %+v", bs)
+	}
+}
+
+func TestCrowdNeverCoversOwner(t *testing.T) {
+	e, f, _ := newEngine(t, "enforce") // владелец 198.51.100.7
+	for i := 10; i < 15; i++ {
+		brute(e, "198.51.100."+itoa(i), 6, t0.Add(time.Duration(i)*time.Minute))
+	}
+	if len(f.nets) != 0 {
+		t.Fatalf("забанена подсеть владельца: %v", f.nets)
+	}
+}
+
+func itoa(i int) string { return strconv.Itoa(i) }
+
+func TestWeekly(t *testing.T) {
+	e, _, _ := newEngine(t, "observe")
+	now := time.Now()
+	brute(e, "203.0.113.40", 10, now.Add(-time.Hour))
+	e.Handle(event.Event{Time: now.Add(-time.Hour), Source: event.SourceWeb, Kind: event.WebHit, IP: netip.MustParseAddr("203.0.113.7"), Path: "/", Status: 200, UA: "meta-externalagent/1.1", Site: "example.com"})
+	e.flush()
+	txt := e.Weekly(now)
+	for _, want := range []string{"наблюдение", "SSH: 10 неудачных входов с 1 адресов", "203.0.113.40 (10)", "Было бы банов: 1", "meta-externalagent 1"} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("нет %q в отчёте:\n%s", want, txt)
+		}
+	}
+	if got := n(1234567); got != "1 234 567" {
+		t.Errorf("n: %q", got)
+	}
+}
+
+func TestNextWeekly(t *testing.T) {
+	// Среда → ближайший понедельник; понедельник 10:00 → следующий.
+	wed := time.Date(2026, 12, 16, 12, 0, 0, 0, time.Local)
+	if got := nextWeekly(wed); got.Weekday() != time.Monday || got.Day() != 21 || got.Hour() != 9 {
+		t.Fatalf("среда: %v", got)
+	}
+	mon := time.Date(2026, 12, 21, 10, 0, 0, 0, time.Local)
+	if got := nextWeekly(mon); got.Day() != 28 {
+		t.Fatalf("понедельник после 9: %v", got)
+	}
+	early := time.Date(2026, 12, 21, 8, 0, 0, 0, time.Local)
+	if got := nextWeekly(early); got.Day() != 21 {
+		t.Fatalf("понедельник до 9: %v", got)
+	}
+}

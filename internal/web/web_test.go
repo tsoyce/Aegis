@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +22,8 @@ func setup(t *testing.T) (*Server, *engine.Engine) {
 	cfg := config.Default()
 	cfg.DataDir = t.TempDir()
 	cfg.Panel.Password = "secret"
-	cfg.Allow.CIDRs = []string{"198.51.100.7"}
+	// 192.0.2.1 — адрес httptest по умолчанию: тесты ходят «из дома».
+	cfg.Allow.CIDRs = []string{"198.51.100.7", "192.0.2.1/32"}
 	cfg.API.Sites = append(cfg.API.Sites, struct {
 		Name  string `toml:"name"`
 		Token string `toml:"token"`
@@ -60,7 +63,7 @@ func TestPanelNeedsLogin(t *testing.T) {
 	if len(c) == 0 {
 		t.Fatal("нет сессии после входа")
 	}
-	for _, p := range []string{"/", "/feed", "/bans", "/ssh", "/ip/192.0.2.1"} {
+	for _, p := range []string{"/", "/feed", "/bans", "/ssh", "/ip/192.0.2.1", "/bots", "/health", "/mode"} {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest("GET", p, nil)
 		r.AddCookie(c[0])
@@ -121,4 +124,159 @@ func TestSiteAPI(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `"advice":"allow"`) || !strings.Contains(w.Body.String(), `"own":true`) {
 		t.Fatalf("владелец: %s", w.Body)
 	}
+}
+
+func TestModeSwitchNeedsOwnAddress(t *testing.T) {
+	s, e := setup(t)
+	e.Banner.FW = nopFW{}
+	h := s.Panel()
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "/login", strings.NewReader("password=secret"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.ServeHTTP(w, r)
+	c := w.Result().Cookies()[0]
+	csrf := s.sign("c|" + c.Value)[:32]
+	post := func(remote, realIP, body string) {
+		r := httptest.NewRequest("POST", "/mode", strings.NewReader(body+"&csrf="+csrf))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.RemoteAddr = remote
+		if realIP != "" {
+			r.Header.Set("X-Real-IP", realIP)
+		}
+		r.AddCookie(c)
+		h.ServeHTTP(httptest.NewRecorder(), r)
+	}
+	post("127.0.0.1:5000", "192.0.2.77", "do=enforce&confirm=on") // чужой адрес за nginx
+	if e.Mode() != "observe" {
+		t.Fatal("баны включены с адреса вне белого списка")
+	}
+	post("127.0.0.1:5000", "198.51.100.7", "do=enforce") // без галочки
+	if e.Mode() != "observe" {
+		t.Fatal("баны включены без подтверждения")
+	}
+	post("192.0.2.77:5000", "198.51.100.7", "do=enforce&confirm=on") // X-Real-IP не с петли не верим
+	if e.Mode() != "observe" {
+		t.Fatal("поверили подделанному X-Real-IP")
+	}
+	post("127.0.0.1:5000", "198.51.100.7", "do=enforce&confirm=on")
+	if e.Mode() != "enforce" {
+		t.Fatal("свой адрес с подтверждением не включил баны")
+	}
+	post("127.0.0.1:5000", "198.51.100.7", "do=observe") // v0.4: с чужого адреса панель за замком
+	if e.Mode() != "observe" {
+		t.Fatal("выключение не сработало")
+	}
+}
+
+type nopFW struct{}
+
+func (nopFW) Setup([]netip.Prefix) error               { return nil }
+func (nopFW) Ban(netip.Addr, time.Duration) error      { return nil }
+func (nopFW) Unban(netip.Addr) error                   { return nil }
+func (nopFW) BanNet(netip.Prefix, time.Duration) error { return nil }
+func (nopFW) UnbanNet(netip.Prefix) error              { return nil }
+func (nopFW) Teardown() error                          { return nil }
+
+// v0.3: экран «Боты» — правила сохраняются целиком, опасное правило не
+// проходит, заготовка для nginx появляется только при включённом применении.
+func TestBotsRules(t *testing.T) {
+	s, e := setup(t)
+	e.Store.Batch(nil, map[store.Rollup]int{
+		{Hour: time.Now().Truncate(time.Hour), Source: "bot", Kind: "meta-externalagent", Bucket: "example.com"}: 900,
+		{Hour: time.Now().Truncate(time.Hour), Source: "bot", Kind: "curl", Bucket: "example.com"}:               5,
+	})
+	unit := filepath.Join(t.TempDir(), "aegis-nginx.path")
+	old := NginxUnit
+	NginxUnit = unit
+	t.Cleanup(func() { NginxUnit = old })
+
+	h := s.Panel()
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "/login", strings.NewReader("password=secret"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.ServeHTTP(w, r)
+	c := w.Result().Cookies()[0]
+	csrf := s.sign("c|" + c.Value)[:32]
+	get := func() string {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("GET", "/bots", nil)
+		r.AddCookie(c)
+		h.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("/bots: %d %s", w.Code, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	post := func(body string) {
+		r := httptest.NewRequest("POST", "/bots", strings.NewReader(body+"&csrf="+csrf))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.AddCookie(c)
+		h.ServeHTTP(httptest.NewRecorder(), r)
+	}
+	page := get()
+	if !strings.Contains(page, "example.com") || !strings.Contains(page, "meta-externalagent") || strings.Contains(page, ">curl<") {
+		t.Fatalf("на экране нет ИИ-краулера по сайту или лишний бот:\n%s", page)
+	}
+	if !strings.Contains(page, "aegis nginx-enable") {
+		t.Fatal("не сказано, что применение выключено")
+	}
+	stage := filepath.Join(e.Cfg.DataDir, "nginx", "http.conf")
+
+	post("a%7C*%7Cmeta-externalagent=block&a%7Cexample.com%7CGPTBot=allow&a%7Cexample.com%7C*=")
+	if rs, _ := e.Store.BotRules(); len(rs) != 2 {
+		t.Fatalf("сохранено: %+v", rs)
+	}
+	if _, err := os.Stat(stage); err == nil {
+		t.Fatal("заготовка для nginx без aegis nginx-enable")
+	}
+
+	post("a%7Cx.com%3B+%7D%7C*=block") // инъекция в имени сайта
+	if rs, _ := e.Store.BotRules(); len(rs) != 2 {
+		t.Fatalf("опасное правило изменило набор: %+v", rs)
+	}
+
+	os.WriteFile(unit, nil, 0o644)
+	post("a%7C*%7Cmeta-externalagent=block")
+	b, err := os.ReadFile(stage)
+	if err != nil || !strings.Contains(string(b), "meta-externalagent$\" block") {
+		t.Fatalf("заготовка: %v\n%s", err, b)
+	}
+	if rs, _ := e.Store.BotRules(); len(rs) != 1 {
+		t.Fatalf("набор не заменён целиком: %+v", rs)
+	}
+	if a, _ := e.Store.Audit(10); len(a) != 2 || a[0].Action != "bots" || a[0].Who != "password" {
+		t.Fatalf("журнал действий: %+v", a)
+	}
+}
+
+// v0.3: «Здоровье» показывает ослепший датчик и действия людей.
+func TestHealth(t *testing.T) {
+	s, e := setup(t)
+	e.Started = time.Now().Add(-time.Hour)
+	e.Handle(event.Event{Time: time.Now(), Source: event.SourceSSH, Kind: event.SSHFail, IP: netip.MustParseAddr("203.0.113.9"), User: "root"})
+	e.SensorFailed(event.SourceWeb, os.ErrPermission)
+	e.Audit("tester", "ban", "203.0.113.9", "проверка")
+	h := s.Panel()
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "/login", strings.NewReader("password=secret"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.ServeHTTP(w, r)
+	w = httptest.NewRecorder()
+	r = httptest.NewRequest("GET", "/health", nil)
+	r.AddCookie(w0(t, h))
+	h.ServeHTTP(w, r)
+	body := w.Body.String()
+	for _, want := range []string{"Требует внимания", "permission denied", "tester", "203.0.113.9", "последнее"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("нет %q на экране", want)
+		}
+	}
+}
+
+func w0(t *testing.T, h http.Handler) *http.Cookie {
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "/login", strings.NewReader("password=secret"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.ServeHTTP(w, r)
+	return w.Result().Cookies()[0]
 }

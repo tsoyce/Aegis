@@ -77,6 +77,37 @@ CREATE TABLE IF NOT EXISTS allow (
 	at INTEGER NOT NULL
 );
 
+-- v0.3: правила ботов по сайтам (site/bot могут быть «*»).
+CREATE TABLE IF NOT EXISTS bot_rules (
+	site TEXT NOT NULL,
+	bot TEXT NOT NULL,
+	action TEXT NOT NULL,
+	PRIMARY KEY (site, bot)
+);
+
+-- v0.3: журнал действий людей (панель, командная строка).
+CREATE TABLE IF NOT EXISTS audit (
+	at INTEGER NOT NULL,
+	who TEXT NOT NULL,
+	action TEXT NOT NULL,
+	target TEXT NOT NULL,
+	note TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS audit_at ON audit(at);
+
+-- v0.4: замок панели — доверенные сети и устройства (устройство — хеш
+-- случайного ключа из cookie, сам ключ в базе не хранится).
+CREATE TABLE IF NOT EXISTS panel_trust (
+	id INTEGER PRIMARY KEY,
+	kind TEXT NOT NULL,
+	value TEXT NOT NULL UNIQUE,
+	note TEXT NOT NULL,
+	who TEXT NOT NULL,
+	at INTEGER NOT NULL,
+	last_used INTEGER NOT NULL DEFAULT 0,
+	last_ip TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS known_logins (
 	user TEXT NOT NULL,
 	ip TEXT NOT NULL,
@@ -100,7 +131,7 @@ func Open(dir string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(4)
-	if _, err := db.Exec(schema); err != nil {
+	if _, err := db.Exec(schema + learnSchema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("схема: %w", err)
 	}
@@ -276,6 +307,32 @@ func (s *Store) Bans(now time.Time, active bool, limit int) ([]Ban, error) {
 		}
 		b.At, b.Until, b.Lifted = fromMS(at), fromMS(until), fromMS(lifted)
 		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// BanStats — v0.3: баны за период для недельного отчёта.
+type BanStats struct{ All, Applied, Nets, Manual int }
+
+func (s *Store) BanStats(since time.Time) BanStats {
+	var b BanStats
+	s.DB.QueryRow(`SELECT count(*), COALESCE(SUM(applied),0), COALESCE(SUM(instr(ip,'/')>0),0), COALESCE(SUM(by<>'auto'),0)
+		FROM bans WHERE at>=?`, ms(since)).Scan(&b.All, &b.Applied, &b.Nets, &b.Manual)
+	return b
+}
+
+// NewLogins — пары «пользователь, адрес», впервые вошедшие после since.
+func (s *Store) NewLogins(since time.Time) ([][2]string, error) {
+	rows, err := s.DB.Query(`SELECT user, ip FROM known_logins WHERE first>=? ORDER BY first`, ms(since))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out [][2]string
+	for rows.Next() {
+		var u, ip string
+		rows.Scan(&u, &ip)
+		out = append(out, [2]string{u, ip})
 	}
 	return out, rows.Err()
 }
@@ -462,6 +519,144 @@ func (s *Store) Allows() ([][2]string, error) {
 		var c, n string
 		rows.Scan(&c, &n)
 		out = append(out, [2]string{c, n})
+	}
+	return out, rows.Err()
+}
+
+// AuditRow — запись журнала действий (v0.3).
+type AuditRow struct {
+	At                        time.Time
+	Who, Action, Target, Note string
+}
+
+func (s *Store) AddAudit(a AuditRow) error {
+	_, err := s.DB.Exec(`INSERT INTO audit(at,who,action,target,note) VALUES(?,?,?,?,?)`,
+		ms(a.At), clip(a.Who, 120), a.Action, clip(a.Target, 120), clip(a.Note, 500))
+	return err
+}
+
+func (s *Store) Audit(limit int) ([]AuditRow, error) {
+	rows, err := s.DB.Query(`SELECT at,who,action,target,note FROM audit ORDER BY at DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AuditRow
+	for rows.Next() {
+		var a AuditRow
+		var at int64
+		if err := rows.Scan(&at, &a.Who, &a.Action, &a.Target, &a.Note); err != nil {
+			return nil, err
+		}
+		a.At = fromMS(at)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// Trust — доверенная сеть (kind net, value — префикс) или устройство
+// (kind device, value — sha256 ключа устройства). v0.4.
+type Trust struct {
+	ID           int64
+	Kind, Value  string
+	Note, Who    string
+	At, LastUsed time.Time
+	LastIP       string
+}
+
+func (s *Store) AddTrust(t Trust) error {
+	_, err := s.DB.Exec(`INSERT INTO panel_trust(kind,value,note,who,at) VALUES(?,?,?,?,?)
+		ON CONFLICT(value) DO UPDATE SET note=excluded.note`, t.Kind, t.Value, clip(t.Note, 120), clip(t.Who, 120), ms(t.At))
+	return err
+}
+
+func (s *Store) DelTrust(id int64) error {
+	_, err := s.DB.Exec(`DELETE FROM panel_trust WHERE id=?`, id)
+	return err
+}
+
+func (s *Store) TouchTrust(id int64, ip string, at time.Time) {
+	s.DB.Exec(`UPDATE panel_trust SET last_used=?, last_ip=? WHERE id=?`, ms(at), ip, id)
+}
+
+func (s *Store) Trusts() ([]Trust, error) {
+	rows, err := s.DB.Query(`SELECT id,kind,value,note,who,at,last_used,last_ip FROM panel_trust ORDER BY kind,at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Trust
+	for rows.Next() {
+		var t Trust
+		var at, lu int64
+		if err := rows.Scan(&t.ID, &t.Kind, &t.Value, &t.Note, &t.Who, &at, &lu, &t.LastIP); err != nil {
+			return nil, err
+		}
+		t.At, t.LastUsed = fromMS(at), fromMS(lu)
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// BotRule — правило бота (v0.3); действие allow|slow|block.
+type BotRule struct{ Site, Bot, Action string }
+
+func (s *Store) BotRules() ([]BotRule, error) {
+	rows, err := s.DB.Query(`SELECT site,bot,action FROM bot_rules ORDER BY site,bot`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BotRule
+	for rows.Next() {
+		var r BotRule
+		if err := rows.Scan(&r.Site, &r.Bot, &r.Action); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SetBotRules заменяет все правила разом: панель шлёт полный набор.
+func (s *Store) SetBotRules(rs []BotRule) error {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM bot_rules`); err != nil {
+		return err
+	}
+	for _, r := range rs {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO bot_rules(site,bot,action) VALUES(?,?,?)`, r.Site, r.Bot, r.Action); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// BotHits — запросы ботов по сайтам из свёрток (source «bot»: kind — имя
+// бота, bucket — сайт).
+type BotHit struct {
+	Site, Bot string
+	N         int
+}
+
+func (s *Store) BotHits(since time.Time) ([]BotHit, error) {
+	rows, err := s.DB.Query(`SELECT bucket,kind,SUM(n) AS c FROM rollups WHERE source='bot' AND hour>=?
+		GROUP BY bucket,kind ORDER BY c DESC`, since.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BotHit
+	for rows.Next() {
+		var h BotHit
+		if err := rows.Scan(&h.Site, &h.Bot, &h.N); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
 	}
 	return out, rows.Err()
 }

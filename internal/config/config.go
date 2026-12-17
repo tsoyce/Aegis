@@ -4,11 +4,13 @@ package config
 import (
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/BurntSushi/toml"
 
 	"github.com/tsoyce/aegis/internal/allow"
+	"github.com/tsoyce/aegis/internal/learn"
 	"github.com/tsoyce/aegis/internal/score"
 )
 
@@ -59,6 +61,10 @@ type Config struct {
 	Ban struct {
 		Steps  []Duration `toml:"steps"`
 		Memory Duration   `toml:"memory"`
+		// Столько разных адресов одной /24 (/48) забанено за crowd_window —
+		// баним всю подсеть. 0 — не банить подсети.
+		Crowd       int      `toml:"crowd"`
+		CrowdWindow Duration `toml:"crowd_window"`
 	} `toml:"ban"`
 
 	Store struct {
@@ -74,6 +80,14 @@ type Config struct {
 		Listen   string `toml:"listen"`
 		Password string `toml:"password"`
 	} `toml:"panel"`
+
+	// Вход в панель через OIDC-провайдер. Пусто — только пароль.
+	SSO struct {
+		Issuer string `toml:"issuer"`
+		// Кроме установившего, пускать тех, у кого access_level у этого
+		// портала не ниже (70 — администратор сервиса). 0 — только установивший.
+		MinLevel int `toml:"min_level"`
+	} `toml:"sso"`
 
 	// API для сайтов: события входа и вопрос «насколько опасен адрес».
 	// У каждого сайта свой токен (заголовок Authorization: Bearer …).
@@ -91,7 +105,26 @@ type Config struct {
 		QuietKeys []string `toml:"quiet_keys"`
 		// Сводка банов не чаще раза в N минут; входы root — сразу.
 		Every Duration `toml:"every"`
+		// v0.3: недельный отчёт по понедельникам в 09:00 (время сервера).
+		Weekly bool `toml:"weekly"`
 	} `toml:"telegram"`
+
+	// v0.3: страна и сеть адреса по базам DB-IP Lite (CC BY 4.0).
+	Geo struct {
+		Enabled bool   `toml:"enabled"`
+		Update  bool   `toml:"update"` // раз в месяц брать свежие базы самому
+		URL     string `toml:"url"`    // шаблон адреса: %s — country|asn, %s — ГГГГ-ММ
+	} `toml:"geo"`
+
+	// v0.3: вебхуки — события JSON-ом на свои адреса, с подписью HMAC.
+	Webhook []struct {
+		URL    string   `toml:"url"`
+		Secret string   `toml:"secret"`
+		Events []string `toml:"events"` // ban, ban_net, audit, ssh_login; пусто — все
+	} `toml:"webhook"`
+
+	// v0.5: слой «Опыт» — docs/LEARNING.md.
+	Learn learn.Config `toml:"learn"`
 }
 
 // Default — значения, с которыми агент работает без конфига.
@@ -111,11 +144,17 @@ func Default() Config {
 	c.Score.Weights = score.DefaultWeights()
 	c.Ban.Steps = []Duration{{10 * time.Minute}, {time.Hour}, {24 * time.Hour}, {7 * 24 * time.Hour}}
 	c.Ban.Memory = Duration{30 * 24 * time.Hour}
+	c.Ban.Crowd = 3
+	c.Ban.CrowdWindow = Duration{24 * time.Hour}
 	c.Store.Events = Duration{14 * 24 * time.Hour}
 	c.Store.Profiles = Duration{90 * 24 * time.Hour}
 	c.Store.Rollups = Duration{365 * 24 * time.Hour}
 	c.Panel.Listen = "127.0.0.1:8790"
 	c.Telegram.Every = Duration{15 * time.Minute}
+	c.Telegram.Weekly = true
+	c.Geo.Update = true
+	c.SSO.MinLevel = 70
+	c.Learn = learn.DefaultConfig()
 	return c
 }
 
@@ -153,10 +192,15 @@ func (c Config) Validate() error {
 			return fmt.Errorf("api.sites: у сайта нужно имя и токен не короче 24 символов")
 		}
 	}
+	for _, h := range c.Webhook {
+		if !strings.HasPrefix(h.URL, "https://") && !strings.HasPrefix(h.URL, "http://127.0.0.1") && !strings.HasPrefix(h.URL, "http://localhost") {
+			return fmt.Errorf("webhook: адрес %q — нужен https:// (http только на петле)", h.URL)
+		}
+	}
 	if len(c.Ban.Steps) == 0 {
 		return fmt.Errorf("ban.steps пуст")
 	}
-	return nil
+	return c.Learn.Validate(t.Limit)
 }
 
 // Enforce — боевой режим.

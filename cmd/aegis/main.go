@@ -1,4 +1,4 @@
-// aegis — сторож сервера: агент (aegis run) и команды управления.
+// aegis — страж сервера: агент (aegis run) и команды управления.
 package main
 
 import (
@@ -27,6 +27,9 @@ import (
 	"github.com/tsoyce/aegis/internal/ban"
 	"github.com/tsoyce/aegis/internal/config"
 	"github.com/tsoyce/aegis/internal/engine"
+	"github.com/tsoyce/aegis/internal/event"
+	"github.com/tsoyce/aegis/internal/geo"
+	"github.com/tsoyce/aegis/internal/nginx"
 	"github.com/tsoyce/aegis/internal/report"
 	"github.com/tsoyce/aegis/internal/sensor"
 	"github.com/tsoyce/aegis/internal/store"
@@ -37,7 +40,7 @@ var version = "dev"
 
 const sock = "/run/aegis/aegis.sock"
 
-const usage = `aegis — сторож сервера
+const usage = `aegis — страж сервера
 
   aegis run                 агент (запускает systemd)
   aegis status              что делает агент
@@ -47,7 +50,18 @@ const usage = `aegis — сторож сервера
   aegis allow IP|СЕТЬ       в белый список навсегда
   aegis panic               снять ВСЕ правила Aegis за секунду и поставить паузу
   aegis resume              снять паузу
+  aegis mode observe|enforce переключить режим (запоминается)
+  aegis panel [open 1h|lock] замок панели: состояние, открыть на время (до суток), закрыть
+  aegis weekly              недельный отчёт (тот, что уходит в Telegram)
+  aegis learn status        опыт: детекторы, модель, метрики за 14 дней
+  aegis learn explain IP    что опыт думает об адресе и почему
+  aegis learn replay [-since 336h] повтор на истории из базы: метрики без агента
+  aegis learn sleep         ночной пересчёт сейчас
   aegis check               проверить конфиг
+  aegis geo-update          скачать базы стран и сетей (DB-IP Lite)
+  aegis nginx-enable        разрешить панели применять правила ботов в nginx
+  aegis nginx-off           убрать правила ботов из nginx и выключить применение
+  aegis nginx-apply         применить заготовку (запускает юнит aegis-nginx)
   aegis install             установить (systemd, режим наблюдения)
   aegis uninstall [-purge]  удалить и вернуть сервер как было
   aegis version
@@ -119,6 +133,32 @@ func main() {
 		fmt.Printf("Правила Aegis сняты за %s. Агент на паузе: баны только записываются.\nВернуть: aegis resume\n", time.Since(start).Round(time.Millisecond))
 	case "resume":
 		call("POST", "/api/resume", nil)
+	case "weekly":
+		weekly()
+	case "learn":
+		learnCmd(load, pos, fs)
+	case "panel":
+		// v0.4: замок панели с сервера — на случай, если доверенных мест под рукой нет.
+		switch {
+		case len(pos) == 0:
+			call("GET", "/api/panel", nil)
+		case pos[0] == "lock":
+			call("POST", "/api/panel", map[string]string{"for": ""})
+		case pos[0] == "open":
+			d := "1h"
+			if len(pos) > 1 {
+				d = pos[1]
+			}
+			call("POST", "/api/panel", map[string]string{"for": d})
+		default:
+			log.Fatal("aegis panel [open 1h|lock]")
+		}
+	case "mode":
+		if len(pos) == 0 {
+			call("GET", "/api/status", nil)
+			return
+		}
+		call("POST", "/api/mode", map[string]string{"mode": pos[0]})
 	case "check":
 		c := load()
 		if _, err := regexp.Compile(c.Web.SiteFrom); err != nil {
@@ -135,6 +175,27 @@ func main() {
 			}
 			fmt.Printf("  %s → %s\n", f, w.SiteOf(f))
 		}
+	case "nginx-apply":
+		c := load()
+		r := nginx.Apply(nginx.DefaultPaths(c.DataDir), nginx.RunNginx)
+		if !r.OK {
+			log.Fatalf("правила ботов не применены: %s", r.Error)
+		}
+		fmt.Printf("Правила ботов применены: действуют на %d из %d сайтов.\n", r.Covered, r.Sites)
+	case "geo-update":
+		c := load()
+		dir := filepath.Join(c.DataDir, "geo")
+		if err := geo.Update(context.Background(), dir, c.Geo.URL, time.Now()); err != nil {
+			log.Fatalf("гео: %v", err)
+		}
+		fmt.Printf("Базы стран и сетей обновлены в %s. Агент подхватит их в течение часа.\n", dir)
+		if !c.Geo.Enabled {
+			fmt.Println("Чтобы они использовались: [geo] enabled = true в конфиге и systemctl restart aegis.")
+		}
+	case "nginx-enable":
+		nginxEnable(load())
+	case "nginx-off":
+		nginxOff(load())
 	case "install":
 		install(*cfgPath)
 	case "uninstall":
@@ -144,6 +205,48 @@ func main() {
 	default:
 		fmt.Print(usage)
 		os.Exit(2)
+	}
+}
+
+// learnCmd — v0.5: команды слоя «Опыт».
+func learnCmd(load func() config.Config, pos []string, fs *flag.FlagSet) {
+	sub := "status"
+	if len(pos) > 0 {
+		sub = pos[0]
+	}
+	switch sub {
+	case "status":
+		call("GET", "/api/learn", nil)
+	case "explain":
+		if len(pos) < 2 {
+			log.Fatal("aegis learn explain IP")
+		}
+		call("GET", "/api/learn/ip/"+pos[1], nil)
+	case "sleep":
+		call("POST", "/api/learn/sleep", nil)
+	case "replay":
+		c := load()
+		since := 14 * 24 * time.Hour
+		fs.Visit(func(f *flag.Flag) { // -since задан явно; по умолчанию — 14 дней (срок сырых событий)
+			if f.Name == "since" {
+				since, _ = time.ParseDuration(f.Value.String())
+			}
+		})
+		st, err := store.Open(c.DataDir)
+		if err != nil {
+			log.Fatalf("хранилище: %v", err)
+		}
+		defer st.Close()
+		now := time.Now()
+		start := time.Now()
+		r, err := engine.Replay(c, st, now.Add(-since), now)
+		if err != nil {
+			log.Fatalf("повтор: %v", err)
+		}
+		r.Print(os.Stdout)
+		fmt.Printf("\nЗаняло %s. Ничего не записано, фаервол не тронут.\n", time.Since(start).Round(time.Second))
+	default:
+		log.Fatal("aegis learn status|explain IP|replay [-since 336h]|sleep")
 	}
 }
 
@@ -181,6 +284,7 @@ func run(cfg config.Config) {
 				err = sensor.SSHFile(ctx, cfg.SSH.Source, false, e.In)
 			}
 			if ctx.Err() == nil {
+				e.SensorFailed(event.SourceSSH, err)
 				log.Printf("датчик SSH остановился (%v), перезапуск через 5 с", err)
 				time.Sleep(5 * time.Second)
 			}
@@ -230,6 +334,25 @@ func run(cfg config.Config) {
 
 // call — запрос к агенту через unix-сокет.
 func call(method, path string, body any) {
+	v, code := fetch(method, path, body)
+	out, _ := json.MarshalIndent(v, "", "  ")
+	fmt.Println(string(out))
+	if code >= 300 {
+		os.Exit(1)
+	}
+}
+
+// weekly печатает недельный отчёт текстом, как он уходит в Telegram.
+func weekly() {
+	v, code := fetch("GET", "/api/weekly", nil)
+	m, _ := v.(map[string]any)
+	if code >= 300 || m == nil {
+		log.Fatalf("агент: %v", v)
+	}
+	fmt.Println(m["text"])
+}
+
+func fetch(method, path string, body any) (any, int) {
 	c := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
@@ -247,17 +370,53 @@ func call(method, path string, body any) {
 	defer resp.Body.Close()
 	var v any
 	json.NewDecoder(resp.Body).Decode(&v)
-	out, _ := json.MarshalIndent(v, "", "  ")
-	fmt.Println(string(out))
-	if resp.StatusCode >= 300 {
-		os.Exit(1)
-	}
+	return v, resp.StatusCode
 }
 
 const (
-	binPath  = "/usr/local/bin/aegis"
-	unitPath = "/etc/systemd/system/aegis.service"
+	binPath       = "/usr/local/bin/aegis"
+	unitPath      = "/etc/systemd/system/aegis.service"
+	nginxPathUnit = nginx.PathUnit
+	nginxSvcUnit  = "/etc/systemd/system/aegis-nginx.service"
 )
+
+// nginxEnable — v0.3: разрешить панели применять правила ботов в nginx.
+// Отдельный шаг, а не часть install: это правка общего конфига веб-сервера.
+func nginxEnable(c config.Config) {
+	if os.Geteuid() != 0 {
+		log.Fatal("нужен root")
+	}
+	if _, err := exec.LookPath("nginx"); err != nil {
+		log.Fatal("nginx не найден")
+	}
+	if out, err := nginx.RunNginx("-t"); err != nil {
+		log.Fatalf("nginx -t не проходит ещё до Aegis — сначала починить:\n%s", out)
+	}
+	p := nginx.DefaultPaths(c.DataDir)
+	must(os.MkdirAll(p.Stage, 0o700), "каталог заготовки")
+	must(os.WriteFile(nginxSvcUnit, deploy.NginxUnit, 0o644), "юнит")
+	must(os.WriteFile(nginxPathUnit, deploy.NginxPath, 0o644), "юнит")
+	must(sh("systemctl", "daemon-reload"), "systemctl daemon-reload")
+	must(sh("systemctl", "enable", "--now", "aegis-nginx.path"), "запуск")
+	fmt.Println("Готово: правила ботов из панели (раздел «Боты») теперь применяются в nginx.")
+	fmt.Println("Каждое применение проходит nginx -t, при ошибке прежние правила возвращаются.")
+	fmt.Println("Выключить и убрать всё из nginx: aegis nginx-off")
+}
+
+// nginxOff убирает правила ботов из nginx и отключает применение.
+func nginxOff(c config.Config) {
+	if os.Geteuid() != 0 {
+		log.Fatal("нужен root")
+	}
+	sh("systemctl", "disable", "--now", "aegis-nginx.path")
+	os.Remove(nginxPathUnit)
+	os.Remove(nginxSvcUnit)
+	sh("systemctl", "daemon-reload")
+	if err := nginx.Off(nginx.DefaultPaths(c.DataDir), nginx.RunNginx); err != nil {
+		log.Fatalf("nginx: %v", err)
+	}
+	fmt.Println("Правила ботов убраны из nginx, применение выключено. Сохранённые правила остались в панели.")
+}
 
 func must(err error, what string) {
 	if err != nil {
@@ -323,6 +482,10 @@ func uninstall(cfgPath string, purge bool) {
 		log.Fatal("нужен root")
 	}
 	sh("systemctl", "disable", "--now", "aegis")
+	if _, err := os.Stat(nginxPathUnit); err == nil {
+		c, _ := config.Load(cfgPath)
+		nginxOff(c)
+	}
 	if err := ban.NewNFT().Teardown(); err != nil {
 		log.Printf("nft: %v", err)
 	}

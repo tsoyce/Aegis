@@ -1,0 +1,145 @@
+package engine
+
+// v0.5: повтор на истории — `aegis learn replay`. Прогоняет сырые события из
+// базы через правила и слой «Опыт» в памяти (ничего не пишет, фаервол не
+// трогает), засыпая каждую ночь в sleep_at, и считает метрики качества.
+// Даёт первую оценку детекторов ещё до того, как их включили.
+
+import (
+	"fmt"
+	"io"
+	"net/netip"
+	"sort"
+	"time"
+
+	"github.com/tsoyce/aegis/internal/config"
+	"github.com/tsoyce/aegis/internal/event"
+	"github.com/tsoyce/aegis/internal/learn"
+	"github.com/tsoyce/aegis/internal/store"
+)
+
+// ReplayResult — итог повтора.
+type ReplayResult struct {
+	From, To time.Time
+	Events   int
+	IPs      int
+	Nights   int
+	Last     learn.SleepStats
+	Metrics  learn.Metrics
+	Top      []learn.TopFeature
+	Bad      int
+	Good     int
+}
+
+// Replay прогоняет события с since по now.
+func Replay(cfg config.Config, st *store.Store, since, now time.Time) (ReplayResult, error) {
+	c := cfg
+	c.Learn.Enabled = true
+	c.Telegram.Token = ""
+	c.Webhook = nil
+	c.Mode = "observe"
+	e, err := New(c, nil, nil)
+	if err != nil {
+		return ReplayResult{}, err
+	}
+	if extra, err := st.Allows(); err == nil {
+		for _, a := range extra {
+			e.Allow.Add(a[0], a[1])
+		}
+	}
+	e.Learn.Keep = true
+	// Ручные снятия банов — метки «ошибка», расставим по времени.
+	type lift struct {
+		at time.Time
+		ip netip.Addr
+	}
+	var lifts []lift
+	if bs, err := st.Bans(now, false, 1_000_000); err == nil {
+		for _, b := range bs {
+			if a, err := netip.ParseAddr(b.IP); err == nil && !b.Lifted.IsZero() && !b.Lifted.Before(since) {
+				lifts = append(lifts, lift{b.Lifted, a})
+			}
+		}
+	}
+	sort.Slice(lifts, func(i, j int) bool { return lifts[i].at.Before(lifts[j].at) })
+
+	r := ReplayResult{From: since, To: now}
+	var cur time.Time
+	e.Now = func() time.Time { return cur }
+	ips := map[string]bool{}
+	lastHour := time.Time{}
+	err = st.EachEvent(since, func(row store.Row) error {
+		cur = row.TS
+		if row.TS.After(now) {
+			return nil
+		}
+		for len(lifts) > 0 && !lifts[0].at.After(cur) {
+			e.Learn.Label(lifts[0].ip, false, 1, "unban", lifts[0].at)
+			lifts = lifts[1:]
+		}
+		if e.Learn.Due(cur) {
+			r.Last = e.Learn.Sleep(cur)
+			r.Nights++
+		}
+		ip, err := netip.ParseAddr(row.IP)
+		if err != nil {
+			return nil
+		}
+		r.Events++
+		ips[row.IP] = true
+		e.Handle(event.Event{Time: row.TS, Source: event.Source(row.Source), Kind: event.Kind(row.Kind), IP: ip,
+			User: row.User, Site: row.Site, Verb: row.Verb, Path: row.Path, Status: row.Status, UA: row.UA})
+		if len(e.rows) >= 1000 {
+			e.flush()
+		}
+		if h := cur.Truncate(time.Hour); !h.Equal(lastHour) {
+			lastHour = h
+			e.mu.Lock()
+			e.Scorer.Prune(cur, false)
+			e.mu.Unlock()
+			e.dirty = map[netip.Addr]int{}
+		}
+		return nil
+	})
+	if err != nil {
+		return r, err
+	}
+	r.IPs = len(ips)
+	r.Metrics = learn.Compute(e.Learn.KeptS, e.Learn.KeptL, since, now)
+	r.Top = e.Learn.Top(15)
+	seen := map[string]bool{}
+	for _, l := range e.Learn.KeptL {
+		if seen[l.IP] {
+			continue
+		}
+		seen[l.IP] = true
+		if l.Bad {
+			r.Bad++
+		} else {
+			r.Good++
+		}
+	}
+	return r, nil
+}
+
+// Print — отчёт повтора по-человечески.
+func (r ReplayResult) Print(w io.Writer) {
+	pct := func(x float64) string { return fmt.Sprintf("%.0f%%", x*100) }
+	m := r.Metrics
+	fmt.Fprintf(w, "Повтор на истории: %s — %s\n", r.From.Format("02.01 15:04"), r.To.Format("02.01 15:04"))
+	fmt.Fprintf(w, "  событий %d, адресов %d, ночей %d\n", r.Events, r.IPs, r.Nights)
+	fmt.Fprintf(w, "  модель %d: признаков %d, действуют %d\n", r.Last.Model, r.Last.Features, r.Last.Active)
+	fmt.Fprintf(w, "  метки: плохих адресов %d, хороших %d (стаж в повторе не считается)\n\n", r.Bad, r.Good)
+	fmt.Fprintf(w, "Опыт поднял бы (≥ +%d): %d адресов\n", learn.RaiseAt, m.Raised)
+	fmt.Fprintf(w, "  подтверждены правилами, сайтом или человеком: %d (%s)\n", m.Confirmed, pct(m.Precision))
+	fmt.Fprintf(w, "  узнаны раньше правил: %d; опережение, медиана запросов: %d\n", m.Early, m.LeadMedian)
+	fmt.Fprintf(w, "  ложные: на своих %d, на стаже %d\n", m.FalseSafe, m.FalseTenure)
+	fmt.Fprintf(w, "Забанено правилами: %d; опыт поднял раньше бана: %d (%s)\n", m.Banned, m.Covered, pct(m.Coverage))
+	if len(r.Top) > 0 {
+		fmt.Fprintf(w, "\nСильнейшие признаки:\n")
+		for _, t := range r.Top {
+			fmt.Fprintf(w, "  +%-4.0f %s\n", t.P, t.Text)
+		}
+	}
+	fmt.Fprintf(w, "\nПороги для «совета»: подтверждённость ≥95%%, ложных на своих 0, на стаже ≤0,5%%.\n")
+}
