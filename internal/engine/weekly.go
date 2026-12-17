@@ -16,9 +16,9 @@ func (e *Engine) Weekly(now time.Time) string {
 	week := now.Add(-7 * 24 * time.Hour)
 	var b strings.Builder
 	fmt.Fprintf(&b, "Aegis: неделя %s — %s\n", week.Local().Format("02.01"), now.Local().Format("02.01"))
-	mode := "наблюдение (никого не банит)"
+	mode := "защита отключена (только наблюдение)"
 	if e.Enforcing() {
-		mode = "баны включены"
+		mode = "защита включена"
 	} else if e.Paused() {
 		mode = "пауза после panic"
 	}
