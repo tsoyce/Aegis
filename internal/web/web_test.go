@@ -63,7 +63,7 @@ func TestPanelNeedsLogin(t *testing.T) {
 	if len(c) == 0 {
 		t.Fatal("нет сессии после входа")
 	}
-	for _, p := range []string{"/", "/feed", "/bans", "/ssh", "/ip/192.0.2.1", "/bots", "/health", "/mode"} {
+	for _, p := range []string{"/", "/feed", "/bans", "/ssh", "/ip/192.0.2.1", "/bots", "/health", "/mode", "/incidents", "/find?q=nothing"} {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest("GET", p, nil)
 		r.AddCookie(c[0])

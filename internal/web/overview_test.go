@@ -1,0 +1,92 @@
+package web
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tsoyce/aegis/internal/store"
+)
+
+// v0.6: баны склеиваются в кампании по виду и паузе.
+func TestIncidents(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	b := func(min int, ip, reason, by string, applied bool) store.Ban {
+		return store.Ban{IP: ip, At: now.Add(time.Duration(-min) * time.Minute), Reason: reason, By: by, Applied: applied}
+	}
+	bans := []store.Ban{
+		// Перебор root: три адреса двух сетей подряд — одна кампания.
+		b(300, "203.0.113.1", "неверный пароль root по SSH (+40)", "auto", true),
+		b(290, "203.0.113.2", "неверный пароль root по SSH (+40)", "auto", true),
+		b(280, "198.51.100.3", "неверный пароль root по SSH (+40); сеть хостинга: X (+15)", "auto", true),
+		// Тот же вид после паузы больше часа — новая кампания.
+		b(100, "198.51.100.4", "неверный пароль root по SSH (+40)", "auto", false),
+		b(200, "192.0.2.0/24", "из подсети забанено 3 адресов за 24 ч: 1, 2, 3", "auto", true),
+		b(50, "192.0.2.9", "вручную", "manual", true),
+		b(3000, "192.0.2.10", "ищет уязвимости: /.env (+50)", "auto", true), // старше окна
+	}
+	inc := incidents(bans, now.Add(-24*time.Hour))
+	if len(inc) != 4 {
+		t.Fatalf("кампаний %d, а нужно 4: %+v", len(inc), inc)
+	}
+	if inc[0].Key != "manual" || inc[1].Key != "ssh_root" || inc[1].N() != 1 || inc[1].OutText() != "был бы бан" {
+		t.Errorf("порядок или итог: %+v", inc[:2])
+	}
+	root := inc[3]
+	if root.Key != "ssh_root" || root.N() != 3 || root.Nets != 2 || root.Applied != 3 {
+		t.Errorf("перебор root: %+v", root)
+	}
+	if s := root.Summary(); !strings.Contains(s, "3 адресов из 2 сетей") || strings.Contains(s, "(+") {
+		t.Errorf("сводка: %q", s)
+	}
+	if inc[2].Key != "crowd" || inc[2].OutText() != "бан сети" || strings.Contains(inc[2].Summary(), ": 1, 2") {
+		t.Errorf("толпа: %+v %q", inc[2], inc[2].Summary())
+	}
+	if inc[0].Href() != "/ip/192.0.2.9" || root.Href() != "/bans" {
+		t.Errorf("ссылки: %s %s", inc[0].Href(), root.Href())
+	}
+}
+
+// v0.6: поиск из шапки ведёт адрес в карточку, сайт — в ленту.
+func TestFind(t *testing.T) {
+	s, _ := setup(t)
+	h := s.Panel()
+	c := pwLogin(t, h)
+	s.S.Batch([]store.Row{{TS: time.Now(), IP: "198.51.100.1", Source: "web", Kind: "web_hit", Site: "shop.example"}}, nil)
+	for q, want := range map[string]string{
+		"192.0.2.5":     "/ip/192.0.2.5",
+		"2001:db8::1":   "/ip/2001:db8::1",
+		"192.0.2.5/32":  "/ip/192.0.2.5",
+		"SHOP.example":  "/feed?site=shop.example",
+		" 203.0.113.7 ": "/ip/203.0.113.7",
+	} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("GET", "/find?q="+strings.ReplaceAll(q, " ", "+"), nil)
+		r.AddCookie(c)
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusSeeOther || w.Header().Get("Location") != want {
+			t.Errorf("%q → %d %s, а нужно %s", q, w.Code, w.Header().Get("Location"), want)
+		}
+	}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("GET", "/find?q=shop", nil)
+	r.AddCookie(c)
+	h.ServeHTTP(w, r)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "shop.example") {
+		t.Errorf("подсказка сайта: %d", w.Code)
+	}
+}
+
+func pwLogin(t *testing.T, h http.Handler) *http.Cookie {
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "/login", strings.NewReader("password=secret"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.ServeHTTP(w, r)
+	c := w.Result().Cookies()
+	if len(c) == 0 {
+		t.Fatal("нет сессии")
+	}
+	return c[0]
+}
