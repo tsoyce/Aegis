@@ -327,6 +327,15 @@ func run(cfg config.Config) {
 		mode = "пауза после panic"
 	}
 	log.Printf("aegis %s запущен, режим — %s; белый список: %d записей", version, mode, len(e.Allow.Prefixes()))
+	// v0.5.2 «Мост»: второй сервер шлёт снимки, основная панель следит за связью.
+	if srv.Sender != nil {
+		log.Printf("мост: снимки сервера %s уходят на %s раз в %s", srv.Sender.Name, srv.Sender.URL, cfg.Bridge.Every.Duration)
+		go srv.Sender.Run(ctx)
+	}
+	if srv.Bridge.Enabled() {
+		log.Printf("мост: принимаю снимки от %d серверов", len(srv.Bridge.Peers))
+		go srv.Bridge.Watch(ctx, e.Notify.Now)
+	}
 	e.Run(ctx)
 	ul.Close()
 	log.Printf("aegis остановлен")

@@ -34,3 +34,33 @@ func TestBadAllowStops(t *testing.T) {
 		t.Fatal("кривой белый список принят")
 	}
 }
+
+func TestBridgeValidate(t *testing.T) {
+	const sec = "0123456789abcdef0123456789abcdef"
+	ok := Default()
+	ok.Bridge.Name, ok.Bridge.URL, ok.Bridge.Secret = "vpn", "https://aegis.example.com/v1/bridge", sec
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("верный мост: %v", err)
+	}
+	cases := map[string]func(c *Config){
+		"http наружу":     func(c *Config) { c.Bridge.URL = "http://aegis.example.com/v1/bridge" },
+		"короткий секрет": func(c *Config) { c.Bridge.Secret = "short" },
+		"без имени":       func(c *Config) { c.Bridge.Name = "" },
+		"плохое имя":      func(c *Config) { c.Bridge.Name = "../etc" },
+		"пир без секрета": func(c *Config) { c.Bridge.Peers = []BridgePeer{{Name: "de", Secret: "x"}} },
+		"пир = я":         func(c *Config) { c.Bridge.Peers = []BridgePeer{{Name: "vpn", Secret: sec}} },
+		"пир дважды":      func(c *Config) { c.Bridge.Peers = []BridgePeer{{Name: "de", Secret: sec}, {Name: "de", Secret: sec}} },
+		"пир плохое имя":  func(c *Config) { c.Bridge.Peers = []BridgePeer{{Name: "De/1", Secret: sec}} },
+	}
+	for name, f := range cases {
+		c := ok
+		c.Bridge.Peers = nil
+		f(&c)
+		if c.Validate() == nil {
+			t.Errorf("%s: принято", name)
+		}
+	}
+	if Default().BridgeName() != "main" {
+		t.Error("имя по умолчанию")
+	}
+}

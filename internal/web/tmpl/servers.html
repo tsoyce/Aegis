@@ -1,0 +1,26 @@
+{{define "content"}}
+<h1>Серверы</h1>
+{{if and (not .Peers) (not .Sender)}}<p class="banner">Здесь пока один сервер. Второй подключается мостом: на нём <code>[bridge] url</code> и секрет, здесь — <code>[[bridge.peers]]</code> с тем же секретом. Как — в docs/BRIDGE.md.</p>{{end}}
+{{with .Sender}}<p class="banner {{if .Err}}warn{{else}}ok{{end}}">Этот сервер шлёт снимки на {{.URL}}: {{if .Err}}ошибка — {{.Err}}{{else if .OK.IsZero}}ещё не отправлял{{else}}последний принят {{ago .OK}}{{end}}</p>{{end}}
+<div class="servers">
+{{range .Cards}}
+<a class="card srv" href="/servers/{{.Name}}">
+  <div class="srv-head">
+    <b class="srv-name">{{.Name}}</b>
+    {{if .Self}}<span class="chip c-ok">этот сервер</span>{{else if not .Snap}}<span class="chip c-w">ждёт первый снимок</span>{{else if .Stale}}<span class="chip c-ban">нет связи · {{ago .Seen}}</span>{{else}}<span class="chip c-ok">на связи · {{ago .Seen}}</span>{{end}}
+  </div>
+  {{with .Snap}}
+  <span class="mute">{{.Host}} · Aegis {{.Version}} · {{if eq .Mode "enforce"}}защита включена{{else if eq .Mode "paused"}}пауза после panic{{else}}только наблюдение{{end}}</span>
+  <div class="facts srv-facts">
+    <div><span class="k">SSH: неверный пароль, сутки</span><b>{{num .SSHFail24h}}</b><span class="mute">с {{num .SSHFailIPs24h}} адресов</span></div>
+    <div><span class="k">{{if .Enforcing}}В бане{{else}}Был бы бан{{end}}</span><b>{{num .ActiveBans}}</b><span class="mute">применено {{.AppliedBans}}</span></div>
+    {{with .Fail2ban}}<div><span class="k">fail2ban</span><b>{{if .Running}}{{range $i, $j := .Jails}}{{if $i}} · {{end}}{{$j.Banned}}{{end}}{{else}}—{{end}}</b><span class="mute">{{if .Running}}в бане: {{range $i, $j := .Jails}}{{if $i}}, {{end}}{{$j.Name}}{{end}}{{else}}{{.Err}}{{end}}</span></div>{{end}}
+    <div><span class="k">Нагрузка</span><b>{{load .Load1}}</b><span class="mute">память {{usedpct .MemTotal .MemAvail}}%, диск {{usedpct .DiskTotal .DiskFree}}%</span></div>
+  </div>
+  {{range .Sensors}}{{if .Bad}}<p class="banner warn">Датчик {{.Name}}: {{if .Last.IsZero}}событий не было{{else}}тишина с {{date .Last}}{{end}}</p>{{end}}{{end}}
+  {{end}}
+</a>
+{{end}}
+</div>
+<p class="note">Мост только показывает: банить и менять режим на втором сервере можно на нём самом.</p>
+{{end}}

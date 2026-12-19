@@ -4,6 +4,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -125,6 +126,30 @@ type Config struct {
 
 	// v0.5: слой «Опыт» — docs/LEARNING.md.
 	Learn learn.Config `toml:"learn"`
+
+	// v0.5.2 «Мост»: несколько серверов в одной панели — docs/BRIDGE.md.
+	Bridge struct {
+		// Имя этого сервера в снимках и на экране «Серверы».
+		Name string `toml:"name"`
+		// Второй сервер: куда слать снимки (https://основная-панель/v1/bridge)
+		// и общий с основной панелью секрет. Пусто — не слать.
+		URL    string   `toml:"url"`
+		Secret string   `toml:"secret"`
+		Every  Duration `toml:"every"`
+		// Основная панель: от кого принимать снимки.
+		Peers []BridgePeer `toml:"peers"`
+	} `toml:"bridge"`
+
+	// v0.5.2: соседство с fail2ban.
+	Fail2ban struct {
+		// Брать адреса из ignoreip fail2ban в белый список Aegis.
+		TrustIgnoreIP bool `toml:"trust_ignoreip"`
+	} `toml:"fail2ban"`
+}
+
+type BridgePeer struct {
+	Name   string `toml:"name"`
+	Secret string `toml:"secret"`
 }
 
 // Default — значения, с которыми агент работает без конфига.
@@ -155,6 +180,7 @@ func Default() Config {
 	c.Geo.Update = true
 	c.SSO.MinLevel = 70
 	c.Learn = learn.DefaultConfig()
+	c.Bridge.Every = Duration{time.Minute}
 	return c
 }
 
@@ -200,7 +226,52 @@ func (c Config) Validate() error {
 	if len(c.Ban.Steps) == 0 {
 		return fmt.Errorf("ban.steps пуст")
 	}
+	if err := c.validateBridge(); err != nil {
+		return err
+	}
 	return c.Learn.Validate(t.Limit)
+}
+
+var bridgeName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+func (c Config) validateBridge() error {
+	b := c.Bridge
+	if b.Name != "" && !bridgeName.MatchString(b.Name) {
+		return fmt.Errorf("bridge.name: %q — латиница в нижнем регистре, цифры, - и _, до 32 знаков", b.Name)
+	}
+	if b.URL != "" {
+		if !strings.HasPrefix(b.URL, "https://") && !strings.HasPrefix(b.URL, "http://127.0.0.1") && !strings.HasPrefix(b.URL, "http://localhost") {
+			return fmt.Errorf("bridge.url: %q — нужен https:// (http только на петле)", b.URL)
+		}
+		if b.Name == "" {
+			return fmt.Errorf("bridge: чтобы слать снимки, нужно имя сервера bridge.name")
+		}
+		if len(b.Secret) < 32 {
+			return fmt.Errorf("bridge.secret: нужен секрет не короче 32 символов")
+		}
+	}
+	seen := map[string]bool{}
+	for _, p := range b.Peers {
+		if !bridgeName.MatchString(p.Name) {
+			return fmt.Errorf("bridge.peers: имя %q — латиница в нижнем регистре, цифры, - и _, до 32 знаков", p.Name)
+		}
+		if p.Name == c.BridgeName() || seen[p.Name] {
+			return fmt.Errorf("bridge.peers: имя %q повторяется", p.Name)
+		}
+		seen[p.Name] = true
+		if len(p.Secret) < 32 {
+			return fmt.Errorf("bridge.peers %s: нужен секрет не короче 32 символов", p.Name)
+		}
+	}
+	return nil
+}
+
+// BridgeName — имя этого сервера на экране «Серверы».
+func (c Config) BridgeName() string {
+	if c.Bridge.Name != "" {
+		return c.Bridge.Name
+	}
+	return "main"
 }
 
 // Enforce — боевой режим.
