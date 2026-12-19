@@ -55,7 +55,7 @@ type Server struct {
 
 	SSO *sso.Client
 
-	// v0.5.2 «Мост»: приём снимков (основная панель) и отправка (второй сервер).
+	// v0.6.1 «Мост»: приём снимков (основная панель) и отправка (второй сервер).
 	Bridge *bridge.Receiver
 	Sender *bridge.Sender
 	f2b    f2bCache
@@ -114,7 +114,7 @@ func New(e *engine.Engine) (*Server, error) {
 		"dur":       func(d time.Duration) string { return engineHuman(d) },
 		"isnet":     func(s string) bool { return strings.Contains(s, "/") },
 		"pair":      func(k, v string) map[string]string { return map[string]string{"K": k, "V": v} },
-		// v0.5.2: экран «Серверы».
+		// v0.6.1: экран «Серверы».
 		"gib": func(v uint64) string { return fmt.Sprintf("%.1f", float64(v)/(1<<30)) },
 		"mib": func(v uint64) string { return strconv.FormatUint(v>>20, 10) },
 		"usedpct": func(total, free uint64) int {
@@ -169,6 +169,8 @@ func (s *Server) Panel() http.Handler {
 	m.HandleFunc("POST /sso/backchannel.php", s.ssoBackchannel)
 	m.HandleFunc("GET /{$}", s.auth(s.summary))
 	m.HandleFunc("GET /feed", s.auth(s.feed))
+	m.HandleFunc("GET /incidents", s.auth(s.incidentsPage))
+	m.HandleFunc("GET /find", s.auth(s.find))
 	m.HandleFunc("GET /feed/stream", s.auth(s.stream))
 	m.HandleFunc("GET /ip/{ip}", s.auth(s.ipCard))
 	m.HandleFunc("POST /ip/{ip}", s.auth(s.csrf(s.ipAction)))
@@ -182,7 +184,7 @@ func (s *Server) Panel() http.Handler {
 	m.HandleFunc("POST /access", s.auth(s.csrf(s.accessSet)))
 	m.HandleFunc("GET /mode", s.auth(s.modePage))
 	m.HandleFunc("POST /mode", s.auth(s.csrf(s.modeSet)))
-	// v0.5.2 «Мост»
+	// v0.6.1 «Мост»
 	m.HandleFunc("GET /servers", s.auth(s.serversPage))
 	m.HandleFunc("GET /servers/{name}", s.auth(s.serverPage))
 	m.HandleFunc("POST /v1/bridge", s.apiBridge)
@@ -514,38 +516,31 @@ type tile struct {
 	Href    string
 }
 
+// summary — v0.6 (Aegis 2.0): одна главная цифра, график по часам,
+// карточка сервера, инциденты и «требует внимания».
 func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	day := now.Add(-24 * time.Hour)
 	fails, failIPs := s.S.Count("ssh", "ssh_fail", day)
 	inv, _ := s.S.Count("ssh", "ssh_invalid_user", day)
-	ai := sum(s.S.Hourly("web", "web_hit", now, 24)) // всего веба
+	web := sum(s.S.Hourly("web", "web_hit", now, 24))
 	aiN, aiBots := s.S.CountBot("ai", day)
 	var hum, humanIPs int
 	s.S.DB.QueryRow(`SELECT count(*), count(DISTINCT ip) FROM events WHERE source='web' AND bot_kind='' AND ts>=?`, day.UnixMilli()).Scan(&hum, &humanIPs)
 	active, _ := s.S.Bans(now, true, 100000)
-	var applied, lastHour int
+	lastHour := 0
 	for _, b := range active {
-		if b.Applied {
-			applied++
-		}
 		if b.At.After(now.Add(-time.Hour)) {
 			lastHour++
 		}
 	}
-	var fakes int
-	s.S.DB.QueryRow(`SELECT count(*) FROM bans WHERE at>=? AND reason LIKE '%rDNS%'`, day.UnixMilli()).Scan(&fakes)
-	inBan := len(active)
-	banLabel := "В бане"
-	if !s.E.Enforcing() {
-		banLabel = "Был бы бан"
+	recent, _ := s.S.Bans(now, false, 5000)
+	inc := incidents(recent, day)
+	more := 0
+	if len(inc) > 6 {
+		more, inc = len(inc)-6, inc[:6]
 	}
-	tiles := []tile{
-		{K: "SSH: неверный пароль, сутки", V: num(fails), D: fmt.Sprintf("с %s адресов, ещё %s чужих имён", num(failIPs), num(inv)), Hot: true, Href: "/ssh"},
-		{K: banLabel, V: num(inBan), D: fmt.Sprintf("+%d за час", lastHour), Href: "/bans"},
-		{K: "ИИ-краулеры", V: num(aiN), D: fmt.Sprintf("запросов, %d ботов", aiBots)},
-		{K: "Люди", V: num(humanIPs), D: fmt.Sprintf("адресов, %s запросов", num(hum)), Href: "/feed?bot=human"},
-	}
+	logins, _ := s.S.NewLogins(day)
 	hourly := s.S.Hourly("ssh", "ssh_fail", now, 24)
 	maxH := 0
 	for _, v := range hourly {
@@ -553,12 +548,53 @@ func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 			maxH = v
 		}
 	}
-	rows, _, _ := s.S.Recent(store.Filter{Limit: 12, MinScore: 1})
+	banLabel := "в бане сейчас"
+	if !s.E.Enforcing() {
+		banLabel = "был бы в бане сейчас"
+	}
+	host, _ := os.Hostname()
+	sens, sensOK := 0, 0
+	for _, src := range []event.Source{event.SourceSSH, event.SourceWeb} {
+		sens++
+		if i := s.E.Sensor(src); !i.Last.IsZero() && i.Restarts == 0 {
+			sensOK++
+		}
+	}
 	topBots, _ := topBotsDay(s.S, day)
+	if len(topBots) > 4 {
+		topBots = topBots[:4]
+	}
 	s.render(w, r, "summary", map[string]any{
-		"Title": "Сводка", "Tiles": tiles, "Hourly": hourly, "MaxH": maxH, "Fakes": fakes,
-		"Rows": rows, "Web": ai, "TopBots": topBots, "Tracked": s.E.Tracked(), "Applied": applied,
+		"Title": "Обзор", "Fails": fails, "FailIPs": failIPs, "Invalid": inv,
+		"InBan": len(active), "LastHour": lastHour, "BanLabel": banLabel, "NewLogins": len(logins),
+		"Hourly": hourly, "MaxH": maxH, "Peak": peakHour(hourly, now),
+		"Web": web, "Humans": humanIPs, "HumanHits": hum, "AI": aiN, "AIBots": aiBots, "TopBots": topBots,
+		"Tracked": s.E.Tracked(), "Host": host, "Load": readSysload(s.E.Cfg.DataDir),
+		"Sensors": sens, "SensorsOK": sensOK, "Learn": s.E.Cfg.Learn.Enabled,
+		"Incidents": inc, "MoreInc": more, "Attn": s.attention(now),
 	})
+}
+
+// incidentsPage — v0.6: все кампании за неделю.
+func (s *Server) incidentsPage(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	bans, _ := s.S.Bans(now, false, 50000)
+	s.render(w, r, "incidents", map[string]any{"Title": "Инциденты", "Incidents": incidents(bans, now.Add(-7*24*time.Hour))})
+}
+
+// peakHour — «пик в 04:00» для подписи графика; пусто, если всё по нулям.
+func peakHour(h []int, now time.Time) string {
+	best, at := 0, -1
+	for i, v := range h {
+		if v > best {
+			best, at = v, i
+		}
+	}
+	if at < 0 {
+		return ""
+	}
+	t := now.Truncate(time.Hour).Add(time.Duration(at-len(h)+1) * time.Hour)
+	return "пик в " + t.Local().Format("15:00") + ", " + num(best)
 }
 
 func topBotsDay(st *store.Store, since time.Time) ([][2]string, error) {
@@ -728,7 +764,20 @@ type hrow struct {
 }
 
 func (s *Server) healthPage(w http.ResponseWriter, r *http.Request) {
-	now := time.Now()
+	rows := s.healthRows(time.Now())
+	audit, _ := s.S.Audit(50)
+	bad := 0
+	for _, r := range rows {
+		if r.Bad {
+			bad++
+		}
+	}
+	s.render(w, r, "health", map[string]any{"Title": "Здоровье", "Rows": rows, "Bad": bad, "Audit": audit})
+}
+
+// healthRows — v0.6: проверки «Здоровья» отдельно от страницы: те же строки
+// поднимаются в «Требует внимания» на обзоре.
+func (s *Server) healthRows(now time.Time) []hrow {
 	cfg := s.E.Cfg
 	var rows []hrow
 	add := func(k, v, d string, bad bool) { rows = append(rows, hrow{k, v, d, bad}) }
@@ -816,7 +865,7 @@ func (s *Server) healthPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	add("Telegram", tg, fmt.Sprintf("вебхуков: %d", len(cfg.Webhook)), false)
-	// v0.5.2 «Мост».
+	// v0.6.1 «Мост».
 	if s.Sender != nil {
 		ok, e := s.Sender.State()
 		v, bad := "ещё не отправлял", up > 5*time.Minute
@@ -864,14 +913,7 @@ func (s *Server) healthPage(w http.ResponseWriter, r *http.Request) {
 		add("Страна и сеть", "базы от "+b.Local().Format("02.01.2006"), "IP Geolocation by DB-IP; обновление раз в месяц", now.Sub(b) > 70*24*time.Hour)
 	}
 
-	audit, _ := s.S.Audit(50)
-	bad := 0
-	for _, r := range rows {
-		if r.Bad {
-			bad++
-		}
-	}
-	s.render(w, r, "health", map[string]any{"Title": "Здоровье", "Rows": rows, "Bad": bad, "Audit": audit})
+	return rows
 }
 
 // procRSS — резидентная память процесса из /proc (0, если нет /proc).

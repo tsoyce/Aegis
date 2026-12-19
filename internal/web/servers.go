@@ -1,6 +1,6 @@
 package web
 
-// v0.5.2 «Мост»: экран «Серверы» и приём снимков со вторых серверов.
+// v0.6.1 «Мост»: экран «Серверы» и приём снимков со вторых серверов.
 // Снимок этого сервера собирается здесь же и тем же кодом уходит по мосту,
 // если этот сервер — второй (bridge.url задан).
 
@@ -12,10 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"strconv"
-	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/tsoyce/aegis/internal/bridge"
@@ -71,12 +68,11 @@ func (s *Server) Snapshot() bridge.Snapshot {
 		Started: s.E.Started, Mode: mode, Enforcing: s.E.Enforcing(),
 		Tracked: s.E.Tracked(), ActiveBans: s.E.ActiveBans(),
 	}
-	snap.Load1 = loadAvg()
-	snap.MemTotal, snap.MemAvail = memInfo()
-	var fs syscall.Statfs_t
-	if syscall.Statfs("/", &fs) == nil {
-		snap.DiskFree, snap.DiskTotal = fs.Bavail*uint64(fs.Bsize), fs.Blocks*uint64(fs.Bsize)
-	}
+	// Те же цифры, что на карточке обзора.
+	l := readSysload(s.E.Cfg.DataDir)
+	snap.Load1 = l.Load1
+	snap.MemTotal, snap.MemAvail = uint64(l.MemAll)<<20, uint64(l.MemAll-l.MemUsed)<<20
+	snap.DiskTotal, snap.DiskFree = uint64(l.DiskAll)<<30, uint64(l.DiskFree)<<30
 	snap.SSHFail24h, snap.SSHFailIPs24h = s.S.Count("ssh", "ssh_fail", day)
 	snap.SSHInvalid24h, _ = s.S.Count("ssh", "ssh_invalid_user", day)
 	snap.SSHHourly = s.S.Hourly("ssh", "ssh_fail", now, 24)
@@ -123,40 +119,6 @@ func (s *Server) Snapshot() bridge.Snapshot {
 	}
 	snap.Fail2ban = s.f2b.get()
 	return snap
-}
-
-func loadAvg() float64 {
-	b, err := os.ReadFile("/proc/loadavg")
-	if err != nil {
-		return 0
-	}
-	f := strings.Fields(string(b))
-	if len(f) == 0 {
-		return 0
-	}
-	v, _ := strconv.ParseFloat(f[0], 64)
-	return v
-}
-
-func memInfo() (total, avail uint64) {
-	b, err := os.ReadFile("/proc/meminfo")
-	if err != nil {
-		return 0, 0
-	}
-	for _, l := range strings.Split(string(b), "\n") {
-		f := strings.Fields(l)
-		if len(f) < 2 {
-			continue
-		}
-		v, _ := strconv.ParseUint(f[1], 10, 64)
-		switch f[0] {
-		case "MemTotal:":
-			total = v << 10
-		case "MemAvailable:":
-			avail = v << 10
-		}
-	}
-	return
 }
 
 // apiBridge — POST /v1/bridge: снимок со второго сервера. Подпись — HMAC

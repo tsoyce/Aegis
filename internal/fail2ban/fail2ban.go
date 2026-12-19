@@ -1,4 +1,4 @@
-// Package fail2ban — v0.5.2: Aegis уживается с fail2ban, а не спорит с ним.
+// Package fail2ban — v0.6.1: Aegis уживается с fail2ban, а не спорит с ним.
 //
 // Aegis не трогает правила и настройки fail2ban. Он только:
 //   - читает состояние тюрем (`fail2ban-client status`) для панели и моста;

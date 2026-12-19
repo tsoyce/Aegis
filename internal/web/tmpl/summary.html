@@ -1,31 +1,64 @@
 {{define "content"}}
-<header class="brand">
-  <img src="/static/mark-hex.svg" alt="" class="brand-mark">
-  <div><h1 class="brand-name">Aegis</h1><span class="brand-sub">группа TSOY</span></div>
-</header>
-<h2 class="sr-title">Сводка</h2>
-<div class="bento">
-  {{range .Tiles}}
-  <a class="tile{{if .Hot}} hot{{end}}"{{with .Href}} href="{{.}}"{{end}}>
-    <span class="k">{{.K}}</span><span class="v">{{.V}}</span><span class="d">{{.D}}</span>
-  </a>
-  {{end}}
-  <div class="tile wide">
-    <span class="k">SSH: неверный пароль по часам, сутки</span>
-    <div class="bars" role="img" aria-label="Неверные пароли SSH по часам">
-      {{$m := .MaxH}}{{range .Hourly}}<i style="--h:{{pct . $m}}%" title="{{.}}"></i>{{end}}
+<h1 class="sr-only">Обзор</h1>
+<section class="hero">
+  <div class="card big">
+    <span class="k">Неверных паролей SSH за сутки</span>
+    <span class="xl">{{num .Fails}}</span>
+    <span class="mute small">с {{num .FailIPs}} адресов{{if .Invalid}} · ещё {{num .Invalid}} попыток с чужими именами{{end}}</span>
+    <div class="subs">
+      <a href="/bans"><b>{{num .InBan}}</b><span>{{.BanLabel}}{{if .LastHour}}, +{{.LastHour}} за час{{end}}</span></a>
+      <a href="/ssh"{{if .NewLogins}} class="alarm"{{end}}><b>{{.NewLogins}}</b><span>новых входов по SSH</span></a>
     </div>
   </div>
-  <div class="tile wide">
-    <span class="k">Веб за сутки</span><span class="v">{{num .Web}}</span>
-    <ul class="mini">{{range .TopBots}}<li><span>{{index . 0}}</span><b>{{index . 1}}</b></li>{{end}}</ul>
+  <div class="card chart">
+    <div class="head"><h2>По часам</h2><span class="mute small">{{.Peak}}</span></div>
+    <div class="bars" role="img" aria-label="Неверные пароли SSH по часам за сутки">
+      {{$m := .MaxH}}{{range .Hourly}}<i style="--h:{{pct . $m}}%" title="{{.}}"></i>{{end}}
+    </div>
+    <div class="axis mute"><span>сутки назад</span><span>12 ч</span><span>сейчас</span></div>
   </div>
-  <div class="tile feedtile">
-    <span class="k">Подозрительные, последние</span>
-    <div class="rows">{{range .Rows}}{{template "row" .}}{{else}}<p class="mute">Пока тихо.</p>{{end}}</div>
-    <a class="more" href="/feed?min=1">Вся лента</a>
+</section>
+
+<section class="servers" aria-label="Серверы">
+  <article class="card server">
+    <div class="head">
+      <div><h2><i class="dot ok"></i>Этот сервер</h2><span class="mute small">{{.Host}} · Aegis {{.Version}}</span></div>
+      <span class="chip {{if .Paused}}c-w{{else if .Observe}}c-w{{else}}c-ban{{end}}">{{if .Paused}}Пауза{{else if .Observe}}Наблюдение{{else}}Защита включена{{end}}</span>
+    </div>
+    <div class="kpis">
+      <a href="/ssh"><b>{{num .Fails}}</b><span>SSH мимо</span></a>
+      <a href="/bans"><b>{{num .InBan}}</b><span>в бане</span></a>
+      <a href="/feed"><b>{{num .Web}}</b><span>запросов к сайтам</span></a>
+      <div><b>{{num .Tracked}}</b><span>адресов в памяти</span></div>
+    </div>
+    {{with .Load}}{{if .MemAll}}
+    <div class="meters">
+      <div{{if gt .LoadPct 85}} class="hi"{{end}}><span>нагрузка</span><i><b style="--w:{{.LoadPct}}%"></b></i><span>{{printf "%.2f" .Load1}}</span></div>
+      <div{{if gt .MemPct 85}} class="hi"{{end}}><span>память</span><i><b style="--w:{{.MemPct}}%"></b></i><span>{{.MemPct}}%</span></div>
+      <div{{if gt .DiskPct 85}} class="hi"{{end}}><span>диск</span><i><b style="--w:{{.DiskPct}}%"></b></i><span>{{.DiskPct}}%</span></div>
+    </div>
+    {{end}}{{end}}
+    <div class="tags">
+      <a href="/health">датчики {{.SensorsOK}}/{{.Sensors}}</a>
+      <span>люди: {{num .Humans}} адресов</span>
+      {{if .AI}}<a href="/bots">ИИ-краулеры: {{num .AI}} запросов, {{.AIBots}} ботов</a>{{end}}
+      {{if .Learn}}<span>опыт: в тени</span>{{end}}
+    </div>
+  </article>
+</section>
+
+<section class="two">
+  <div class="card">
+    <div class="head"><h2>Инциденты · сутки</h2><a href="/incidents" class="more">Все за неделю</a></div>
+    {{template "inc" .Incidents}}
+    {{if .MoreInc}}<a class="more" href="/incidents">Ещё {{.MoreInc}}</a>{{end}}
   </div>
-</div>
-<p class="note">Адресов в памяти: {{num .Tracked}}. Самозванцев за сутки: {{.Fakes}}.</p>
+  <div class="card">
+    <div class="head"><h2>Требует внимания</h2>{{with .Attn}}<span class="mute small">{{len .}}</span>{{end}}</div>
+    {{range .Attn}}<a class="attn" href="{{.Href}}"><i class="dot {{.Level}}"></i><span><b>{{.Title}}</b>{{with .D}}<span class="mute small">{{.}}</span>{{end}}</span></a>
+    {{else}}<p class="calm"><i class="dot ok"></i>Всё спокойно: датчики живы, защита работает, чужих входов не было.</p>{{end}}
+  </div>
+</section>
 {{end}}
-{{define "row"}}<a class="row" href="/ip/{{.IP}}"><span class="t mute">{{clock .TS}}</span><span class="ip">{{.IP}}</span><span class="s">{{what .}}</span><span class="u mute">{{botname .}}</span>{{with verdict .}}<span class="chip {{.Class}}">{{.Text}}</span>{{end}}</a>{{end}}
+{{define "inc"}}{{range .}}<a class="inc" href="{{.Href}}"><span class="t mute">{{hm .To}}</span><span><b>{{.Title}}</b><span class="mute small">{{.Summary}}</span></span><span class="chip {{.OutClass}}">{{.OutText}}</span></a>
+{{else}}<p class="mute">Банов не было.</p>{{end}}{{end}}

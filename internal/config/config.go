@@ -127,7 +127,7 @@ type Config struct {
 	// v0.5: слой «Опыт» — docs/LEARNING.md.
 	Learn learn.Config `toml:"learn"`
 
-	// v0.5.2 «Мост»: несколько серверов в одной панели — docs/BRIDGE.md.
+	// v0.6.1 «Мост»: несколько серверов в одной панели — docs/BRIDGE.md.
 	Bridge struct {
 		// Имя этого сервера в снимках и на экране «Серверы».
 		Name string `toml:"name"`
@@ -140,7 +140,7 @@ type Config struct {
 		Peers []BridgePeer `toml:"peers"`
 	} `toml:"bridge"`
 
-	// v0.5.2: соседство с fail2ban.
+	// v0.6.1: соседство с fail2ban.
 	Fail2ban struct {
 		// Брать адреса из ignoreip fail2ban в белый список Aegis.
 		TrustIgnoreIP bool `toml:"trust_ignoreip"`

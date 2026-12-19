@@ -83,7 +83,7 @@ func New(cfg config.Config, st *store.Store, fw ban.Firewall) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	// v0.5.2: кому верит fail2ban (ignoreip), того не банит и Aegis.
+	// v0.6.1: кому верит fail2ban (ignoreip), того не банит и Aegis.
 	if cfg.Fail2ban.TrustIgnoreIP {
 		for _, a := range fail2ban.IgnoreIPs() {
 			al.Add(a, "ignoreip fail2ban")
