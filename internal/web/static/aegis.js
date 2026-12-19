@@ -14,3 +14,14 @@
     while (feed.children.length > 300) feed.lastElementChild.remove();
   };
 })();
+// v0.6: Ctrl+K (⌘K) и «/» — к поиску в шапке.
+document.addEventListener('keydown', (e) => {
+  const f = document.getElementById('find');
+  if (!f) return;
+  const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || '');
+  if (((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') || (e.key === '/' && !typing)) {
+    e.preventDefault();
+    f.focus();
+    f.select();
+  }
+});

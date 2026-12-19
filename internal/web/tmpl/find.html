@@ -1,0 +1,10 @@
+{{define "content"}}
+<h1>Поиск</h1>
+{{if .Sites}}
+<p class="mute">Сайты, в названии которых есть «{{.Q}}»:</p>
+<div class="card list">{{range .Sites}}<a class="li" href="/feed?site={{.}}"><span class="grow">{{.}}</span><span class="mute small">лента сайта</span></a>{{end}}</div>
+{{else}}
+<p>{{if .Q}}По «{{.Q}}» ничего не нашлось.{{else}}Введите, что искать.{{end}}</p>
+<p class="mute">Ищется адрес (IPv4 или IPv6) — откроется его карточка, или сайт — откроется его лента.</p>
+{{end}}
+{{end}}

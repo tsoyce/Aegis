@@ -13,23 +13,27 @@
 <body class="p-{{.Page}}{{if not .Who}} bare{{end}}">
 {{if .Who}}
 <nav class="side" aria-label="Разделы">
-  <a class="mark" href="/" aria-label="Aegis"><img src="/static/mark.svg" alt=""></a>
-  <a href="/" title="Сводка" {{if eq .Page "summary"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg><span>Сводка</span></a>
-  <a href="/feed" title="Кто приходил" {{if eq .Page "feed"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M2 21c0-4 3-7 7-7s7 3 7 7M17 4a4 4 0 0 1 0 8M22 21c0-3-2-5-4-6"/></svg><span>Гости</span></a>
-  <a href="/bans" title="Баны" {{if eq .Page "bans"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/></svg><span>Баны</span></a>
-  <a href="/ssh" title="SSH" {{if eq .Page "ssh"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><span>SSH</span></a>
-  <a href="/bots" title="Боты" {{if eq .Page "bots"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 8V4M9 13v1M15 13v1M2 13v3M22 13v3"/></svg><span>Боты</span></a>
-  <a href="/health" title="Здоровье" {{if eq .Page "health"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg><span>Здоровье</span></a>
-  <a href="/access" title="Доступ" {{if eq .Page "access"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3M15 8l2 2"/></svg><span>Доступ</span></a>
-  <a href="/mode" title="Режим" {{if eq .Page "mode"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><rect x="2" y="7" width="20" height="10" rx="5"/><circle cx="{{if .Observe}}7{{else}}17{{end}}" cy="12" r="3"/></svg><span>Режим</span></a>
-  <form method="post" action="/logout" class="out"><button title="Выйти" aria-label="Выйти"><svg viewBox="0 0 24 24"><path d="M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10"/></svg></button></form>
+  <a class="mark" href="/" aria-label="Aegis, обзор"><img src="/static/mark.svg" alt=""><span class="mk"><b>Aegis</b><small>страж сервера</small></span></a>
+  {{template "nav" .}}
+  <details class="more-nav">
+    <summary aria-label="Ещё разделы"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg><span>Ещё</span></summary>
+    <div class="sheet">{{template "nav2" .}}</div>
+  </details>
+  <div class="side-foot">
+    <span class="mute small">{{.Here.IP}} · {{if .Here.OK}}{{.Here.Why}}{{else}}недоверенное место{{end}}</span>
+    <form method="post" action="/logout" class="out"><button><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10"/></svg>Выйти</button></form>
+  </div>
 </nav>
 {{end}}
 <main>
 {{if .Who}}
-<div class="lockbar {{if .OpenUntil.IsZero}}locked{{else}}open{{end}}">
-  <a href="/access" class="lockchip"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="{{if .OpenUntil.IsZero}}M8 11V8a4 4 0 0 1 8 0v3{{else}}M8 11V8a4 4 0 0 1 7.5-2{{end}}"/></svg>{{if .OpenUntil.IsZero}}Замок: только доверенные{{else}}Открыто до {{hm .OpenUntil}}, вход только через SSO{{end}}</a>
-  <span class="here mute">{{.Here.IP}} · {{if .Here.OK}}{{.Here.Why}}{{else}}недоверенное место{{end}}</span>
+<div class="top">
+  <form class="find" method="get" action="/find" role="search">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
+    <input name="q" id="find" placeholder="Адрес, сеть или сайт" aria-label="Поиск: адрес, сеть или сайт" autocomplete="off" value="{{.Q}}">
+    <kbd>Ctrl K</kbd>
+  </form>
+  <a href="/access" class="lockchip {{if .OpenUntil.IsZero}}locked{{else}}open{{end}}"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="{{if .OpenUntil.IsZero}}M8 11V8a4 4 0 0 1 8 0v3{{else}}M8 11V8a4 4 0 0 1 7.5-2{{end}}"/></svg>{{if .OpenUntil.IsZero}}Замок: только доверенные{{else}}Открыто до {{hm .OpenUntil}}, вход через SSO{{end}}</a>
 </div>
 {{end}}
 {{if and .Who (or .Observe .Paused)}}
@@ -39,3 +43,17 @@
 </main>
 </body>
 </html>
+{{define "nav"}}{{$p := .Page}}
+  <a href="/" {{if eq $p "summary"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg><span>Обзор</span></a>
+  <a href="/incidents" {{if eq $p "incidents"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><path d="M12 3l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg><span>Инциденты</span></a>
+  <a href="/feed" {{if eq $p "feed"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M2 21c0-4 3-7 7-7s7 3 7 7M17 4a4 4 0 0 1 0 8M22 21c0-3-2-5-4-6"/></svg><span>Гости</span></a>
+  <a href="/bans" {{if eq $p "bans"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/></svg><span>Баны</span></a>
+  <span class="wide-only">{{template "nav2" .}}</span>
+{{end}}
+{{define "nav2"}}{{$p := .Page}}
+  <a href="/ssh" {{if eq $p "ssh"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><span>SSH</span></a>
+  <a href="/bots" {{if eq $p "bots"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 8V4M9 13v1M15 13v1M2 13v3M22 13v3"/></svg><span>Боты</span></a>
+  <a href="/health" {{if eq $p "health"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg><span>Здоровье</span></a>
+  <a href="/access" {{if eq $p "access"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3M15 8l2 2"/></svg><span>Доступ</span></a>
+  <a href="/mode" {{if eq $p "mode"}}aria-current="page"{{end}}><svg viewBox="0 0 24 24"><rect x="2" y="7" width="20" height="10" rx="5"/><circle cx="{{if .Observe}}7{{else}}17{{end}}" cy="12" r="3"/></svg><span>Режим</span></a>
+{{end}}
