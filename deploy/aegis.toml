@@ -137,3 +137,24 @@ paths = "shadow"
 nets = "shadow"
 client = "shadow"
 recidive = "shadow"
+
+[bridge]
+# v0.6.1 «Мост»: несколько серверов в одной панели — docs/BRIDGE.md.
+# Имя этого сервера на экране «Серверы» (пусто — "main").
+name = ""
+# На ВТОРОМ сервере: куда слать снимки и общий секрет (не короче 32 символов,
+# например: openssl rand -hex 32). Соединение исходящее, порт не нужен.
+# url = "https://aegis.example.com/v1/bridge"
+# secret = "..."
+every = "1m"
+
+# На ОСНОВНОЙ панели: от кого принимать снимки (тот же секрет).
+# [[bridge.peers]]
+# name = "vpn"
+# secret = "..."
+
+[fail2ban]
+# Aegis не трогает fail2ban: только показывает его тюрьмы в панели и мосте.
+# true — брать адреса из ignoreip fail2ban в белый список Aegis
+# (кому верит fail2ban, того не забанит и Aegis; шире /8 не берётся).
+trust_ignoreip = false

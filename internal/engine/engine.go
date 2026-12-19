@@ -20,6 +20,7 @@ import (
 	"github.com/tsoyce/aegis/internal/bots"
 	"github.com/tsoyce/aegis/internal/config"
 	"github.com/tsoyce/aegis/internal/event"
+	"github.com/tsoyce/aegis/internal/fail2ban"
 	"github.com/tsoyce/aegis/internal/geo"
 	"github.com/tsoyce/aegis/internal/learn"
 	"github.com/tsoyce/aegis/internal/notify"
@@ -81,6 +82,12 @@ func New(cfg config.Config, st *store.Store, fw ban.Firewall) (*Engine, error) {
 	al, err := allow.New(cfg.Allow.CIDRs)
 	if err != nil {
 		return nil, err
+	}
+	// v0.6.1: кому верит fail2ban (ignoreip), того не банит и Aegis.
+	if cfg.Fail2ban.TrustIgnoreIP {
+		for _, a := range fail2ban.IgnoreIPs() {
+			al.Add(a, "ignoreip fail2ban")
+		}
 	}
 	if st != nil {
 		extra, _ := st.Allows()

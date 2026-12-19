@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/tsoyce/aegis/internal/bots"
+	"github.com/tsoyce/aegis/internal/bridge"
 	"github.com/tsoyce/aegis/internal/engine"
 	"github.com/tsoyce/aegis/internal/event"
 	"github.com/tsoyce/aegis/internal/nginx"
@@ -54,6 +55,11 @@ type Server struct {
 
 	SSO *sso.Client
 
+	// v0.6.1 «Мост»: приём снимков (основная панель) и отправка (второй сервер).
+	Bridge *bridge.Receiver
+	Sender *bridge.Sender
+	f2b    f2bCache
+
 	t      map[string]*template.Template
 	secret []byte
 
@@ -64,6 +70,14 @@ type Server struct {
 func New(e *engine.Engine) (*Server, error) {
 	s := &Server{E: e, S: e.Store, t: map[string]*template.Template{}, revoked: map[string]time.Time{},
 		SSO: sso.New(e.Cfg.SSO.Issuer, e.Cfg.DataDir)}
+	var peers []bridge.Peer
+	for _, p := range e.Cfg.Bridge.Peers {
+		peers = append(peers, bridge.Peer{Name: p.Name, Secret: p.Secret})
+	}
+	s.Bridge = bridge.NewReceiver(filepath.Join(e.Cfg.DataDir, "peers"), peers)
+	if b := e.Cfg.Bridge; b.URL != "" {
+		s.Sender = &bridge.Sender{URL: b.URL, Name: b.Name, Secret: b.Secret, Every: b.Every.Duration, Build: s.Snapshot}
+	}
 	key, err := panelKey(e.Cfg.DataDir)
 	if err != nil {
 		return nil, err
@@ -100,6 +114,16 @@ func New(e *engine.Engine) (*Server, error) {
 		"dur":       func(d time.Duration) string { return engineHuman(d) },
 		"isnet":     func(s string) bool { return strings.Contains(s, "/") },
 		"pair":      func(k, v string) map[string]string { return map[string]string{"K": k, "V": v} },
+		// v0.6.1: экран «Серверы».
+		"gib": func(v uint64) string { return fmt.Sprintf("%.1f", float64(v)/(1<<30)) },
+		"mib": func(v uint64) string { return strconv.FormatUint(v>>20, 10) },
+		"usedpct": func(total, free uint64) int {
+			if total == 0 {
+				return 0
+			}
+			return int((total - free) * 100 / total)
+		},
+		"load": func(v float64) string { return strconv.FormatFloat(v, 'f', 2, 64) },
 		// v0.3: код страны в ленте (пусто без баз гео).
 		"cc": func(ip string) string {
 			a, err := netip.ParseAddr(ip)
@@ -160,6 +184,10 @@ func (s *Server) Panel() http.Handler {
 	m.HandleFunc("POST /access", s.auth(s.csrf(s.accessSet)))
 	m.HandleFunc("GET /mode", s.auth(s.modePage))
 	m.HandleFunc("POST /mode", s.auth(s.csrf(s.modeSet)))
+	// v0.6.1 «Мост»
+	m.HandleFunc("GET /servers", s.auth(s.serversPage))
+	m.HandleFunc("GET /servers/{name}", s.auth(s.serverPage))
+	m.HandleFunc("POST /v1/bridge", s.apiBridge)
 	// API сайтов
 	m.HandleFunc("POST /v1/events", s.site(s.apiEvents))
 	m.HandleFunc("POST /v1/check", s.site(s.apiCheck))
@@ -837,6 +865,32 @@ func (s *Server) healthRows(now time.Time) []hrow {
 		}
 	}
 	add("Telegram", tg, fmt.Sprintf("вебхуков: %d", len(cfg.Webhook)), false)
+	// v0.6.1 «Мост».
+	if s.Sender != nil {
+		ok, e := s.Sender.State()
+		v, bad := "ещё не отправлял", up > 5*time.Minute
+		switch {
+		case e != "":
+			v, bad = "ошибка: "+e, true
+		case !ok.IsZero():
+			v, bad = "последний снимок принят "+ago(ok), now.Sub(ok) > 5*time.Minute
+		}
+		add("Мост", v, "снимки сервера "+s.Sender.Name+" уходят на "+s.Sender.URL, bad)
+	}
+	if s.Bridge.Enabled() {
+		var lost []string
+		for _, p := range s.Bridge.List() {
+			if p.Stale {
+				lost = append(lost, p.Name)
+			}
+		}
+		v := fmt.Sprintf("на связи %d из %d", len(cfg.Bridge.Peers)-len(lost), len(cfg.Bridge.Peers))
+		d := ""
+		if len(lost) > 0 {
+			d = "нет связи: " + strings.Join(lost, ", ")
+		}
+		add("Серверы", v, d, len(lost) > 0)
+	}
 	ng, ngBad := "применение выключено (aegis nginx-enable)", false
 	if _, err := os.Stat(NginxUnit); err == nil {
 		ng = "включено, ещё не применялось"
