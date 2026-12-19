@@ -83,6 +83,10 @@ type Snapshot struct {
 	Bans     []Ban     `json:"bans"`   // последние, не больше 10
 	Logins   []Login   `json:"logins"` // последние входы по SSH, не больше 10
 	Fail2ban *Fail2ban `json:"fail2ban,omitempty"`
+
+	// v0.6.2 «Пульт»: какие команды сервер принимает и итоги выполненных.
+	Control []string `json:"control,omitempty"`
+	Acks    []Ack    `json:"acks,omitempty"`
 }
 
 type Sensor struct {
@@ -153,6 +157,12 @@ func (s *Snapshot) trim() {
 		l := &s.Logins[i]
 		l.User, l.IP = cut(l.User, 40), cut(l.IP, 50)
 	}
+	if len(s.Control) > 8 {
+		s.Control = s.Control[:8]
+	}
+	if len(s.Acks) > keepHistory {
+		s.Acks = s.Acks[:keepHistory]
+	}
 	if f := s.Fail2ban; f != nil {
 		f.Err = cut(f.Err, 200)
 		if len(f.Jails) > 20 {
@@ -180,6 +190,14 @@ type Sender struct {
 	Client            *http.Client
 	Build             func() Snapshot
 
+	// v0.6.2 «Пульт»: принимаемые команды и их исполнитель; DonePath —
+	// файл уже выполненных команд (защита от повтора после перезапуска).
+	Control  map[string]bool
+	Exec     Executor
+	DonePath string
+	done     doneLog
+	again    bool
+
 	mu      sync.Mutex
 	lastOK  time.Time
 	lastErr string
@@ -190,6 +208,8 @@ func (s *Sender) Push(ctx context.Context) error {
 	snap := s.Build()
 	snap.Name = s.Name
 	snap.At = time.Now().UTC()
+	snap.Control = s.ControlKinds()
+	snap.Acks = s.takeAcks()
 	body, err := json.Marshal(snap)
 	if err != nil {
 		return err
@@ -208,11 +228,28 @@ func (s *Sender) Push(ctx context.Context) error {
 		c = &http.Client{Timeout: 10 * time.Second}
 	}
 	resp, err := c.Do(req)
+	var reply struct {
+		Commands []Command `json:"commands"`
+	}
 	if err == nil {
-		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, MaxBody))
 		resp.Body.Close()
 		if resp.StatusCode/100 != 2 {
 			err = fmt.Errorf("основная панель ответила %d", resp.StatusCode)
+		} else {
+			json.Unmarshal(b, &reply)
+		}
+	}
+	if err == nil {
+		// Итоги дошли — больше их не шлём; новые команды выполняем.
+		s.ackSent(len(snap.Acks))
+		if len(reply.Commands) > maxPending {
+			reply.Commands = reply.Commands[:maxPending]
+		}
+		if s.handle(reply.Commands) {
+			s.mu.Lock()
+			s.again = true
+			s.mu.Unlock()
 		}
 	}
 	s.mu.Lock()
@@ -251,10 +288,19 @@ func (s *Sender) Run(ctx context.Context) {
 			log.Printf("мост: связь с основной панелью восстановлена")
 			failing = false
 		}
+		// Выполнили команду — итог уходит почти сразу, а не через минуту.
+		s.mu.Lock()
+		again := s.again
+		s.again = false
+		s.mu.Unlock()
+		wait := t.C
+		if again {
+			wait = time.After(MinGap + time.Second)
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-wait:
 		}
 	}
 }
@@ -287,9 +333,11 @@ type Receiver struct {
 	Peers []Peer
 	Now   func() time.Time
 
-	mu   sync.Mutex
-	seen map[string]Seen
-	lost map[string]bool
+	mu     sync.Mutex
+	seen   map[string]Seen
+	lost   map[string]bool
+	cmds   map[string][]CmdState // v0.6.2: очередь и журнал команд
+	labels map[string]string     // v0.6.2: названия серверов
 }
 
 var (
@@ -300,7 +348,8 @@ var (
 )
 
 func NewReceiver(dir string, peers []Peer) *Receiver {
-	r := &Receiver{Dir: dir, Peers: peers, Now: time.Now, seen: map[string]Seen{}, lost: map[string]bool{}}
+	r := &Receiver{Dir: dir, Peers: peers, Now: time.Now, seen: map[string]Seen{}, lost: map[string]bool{}, cmds: map[string][]CmdState{}}
+	r.loadLabels()
 	for _, p := range peers {
 		b, err := os.ReadFile(filepath.Join(dir, p.Name+".json"))
 		if err != nil {
@@ -361,6 +410,7 @@ func (r *Receiver) Accept(name, tsHdr, sig string, body []byte, from string) err
 	}
 	s := Seen{Snap: snap, Received: now, From: from}
 	r.seen[name] = s
+	r.acks(name, snap.Acks)
 	if r.Dir != "" {
 		if err := os.MkdirAll(r.Dir, 0o700); err == nil {
 			b, _ := json.Marshal(s)

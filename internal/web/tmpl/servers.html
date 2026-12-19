@@ -1,12 +1,12 @@
 {{define "content"}}
 <h1>Серверы</h1>
 {{if and (not .Peers) (not .Sender)}}<p class="banner">Здесь пока один сервер. Второй подключается мостом: на нём <code>[bridge] url</code> и секрет, здесь — <code>[[bridge.peers]]</code> с тем же секретом. Как — в docs/BRIDGE.md.</p>{{end}}
-{{with .Sender}}<p class="banner {{if .Err}}warn{{else}}ok{{end}}">Этот сервер шлёт снимки на {{.URL}}: {{if .Err}}ошибка — {{.Err}}{{else if .OK.IsZero}}ещё не отправлял{{else}}последний принят {{ago .OK}}{{end}}</p>{{end}}
+{{with .Sender}}<p class="banner {{if .Err}}warn{{else}}ok{{end}}">Этот сервер шлёт снимки на {{.URL}}: {{if .Err}}ошибка — {{.Err}}{{else if .OK.IsZero}}ещё не отправлял{{else}}последний принят {{ago .OK}}{{end}}. Команды оттуда: {{with .Control}}{{range $i, $k := .}}{{if $i}}, {{end}}{{$k}}{{end}}{{else}}не принимает{{end}}.</p>{{end}}
 <div class="servers">
 {{range .Cards}}
 <a class="card srv" href="/servers/{{.Name}}">
   <div class="srv-head">
-    <b class="srv-name">{{.Name}}</b>
+    <b class="srv-name">{{.Title}}</b>
     {{if .Self}}<span class="chip c-ok">этот сервер</span>{{else if not .Snap}}<span class="chip c-w">ждёт первый снимок</span>{{else if .Stale}}<span class="chip c-ban">нет связи · {{ago .Seen}}</span>{{else}}<span class="chip c-ok">на связи · {{ago .Seen}}</span>{{end}}
   </div>
   {{with .Snap}}
@@ -22,5 +22,5 @@
 </a>
 {{end}}
 </div>
-<p class="note">Мост только показывает: банить и менять режим на втором сервере можно на нём самом.</p>
+<p class="note">Управлять вторым сервером — на его странице: режим, баны, белый список. Какие команды он принимает, решает он сам (<code>[bridge] control</code>).</p>
 {{end}}

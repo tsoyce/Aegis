@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -108,5 +109,127 @@ func TestBridgeOffByDefault(t *testing.T) {
 	s.Panel().ServeHTTP(w, pushReq(t, bridge.Snapshot{}, peerSecret, "203.0.113.50"))
 	if w.Code != 404 {
 		t.Fatalf("мост без настроек: %d", w.Code)
+	}
+}
+
+func TestServerCommands(t *testing.T) {
+	s := setupBridge(t)
+	h := s.Panel()
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, pushReq(t, bridge.Snapshot{Mode: "observe", Control: []string{"mode", "ban", "unban", "allow"}}, peerSecret, "203.0.113.50"))
+	if w.Code != 202 {
+		t.Fatalf("снимок: %d", w.Code)
+	}
+	c := w0(t, h)
+	csrf := s.sign("c|" + c.Value)[:32]
+	post := func(path, body, from string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("POST", path, strings.NewReader(body+"&csrf="+csrf))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if from != "" {
+			r.RemoteAddr = from + ":5555"
+		}
+		r.AddCookie(c)
+		h.ServeHTTP(w, r)
+		return w
+	}
+	loc := func(w *httptest.ResponseRecorder) string {
+		l, _ := url.QueryUnescape(w.Header().Get("Location"))
+		return l
+	}
+
+	// Без CSRF — отказ.
+	w = httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "/servers/vpn/cmd", strings.NewReader("do=ban&arg=203.0.113.9"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.AddCookie(c)
+	h.ServeHTTP(w, r)
+	if w.Code == http.StatusSeeOther && strings.Contains(loc(w), "отправлена") {
+		t.Fatal("команда без CSRF")
+	}
+	// Защиту без галочки и сеть шире /24 не отправляем.
+	if l := loc(post("/servers/vpn/cmd", "do=enforce", "")); !strings.Contains(l, "галочку") {
+		t.Fatalf("enforce без галочки: %s", l)
+	}
+	if l := loc(post("/servers/vpn/cmd", "do=ban&arg=10.0.0.0/8", "")); !strings.Contains(l, "шире") {
+		t.Fatalf("бан /8: %s", l)
+	}
+	if l := loc(post("/servers/vpn/cmd", "do=allow&arg=0.0.0.0/0", "")); !strings.Contains(l, "шире") {
+		t.Fatalf("белый список 0/0: %s", l)
+	}
+	// Своими кнопками нельзя слать команды «этому серверу» через мост.
+	if w := post("/servers/main/cmd", "do=ban&arg=203.0.113.9", ""); w.Code != 404 {
+		t.Fatalf("команда себе: %d", w.Code)
+	}
+	for _, body := range []string{"do=ban&arg=203.0.113.9&ttl=2h", "do=enforce&confirm=on", "do=unban&arg=203.0.113.9"} {
+		if l := loc(post("/servers/vpn/cmd", body, "")); !strings.Contains(l, "отправлена") {
+			t.Fatalf("%s: %s", body, l)
+		}
+	}
+	// Включить защиту с недоверенного места нельзя: замок панели не пускает
+	// туда вовсе, а если пустил (открыт на время) — отказ в обработчике.
+	if w := post("/servers/vpn/cmd", "do=enforce&confirm=on", "198.51.100.200"); w.Code != 403 && !strings.Contains(loc(w), "доверенного") {
+		t.Fatalf("enforce снаружи: %d %s", w.Code, loc(w))
+	}
+	p := s.Bridge.Pending("vpn")
+	if len(p) != 3 || p[0].Kind != "ban" || p[0].TTL != "2h" || p[1].Kind != "mode" || p[1].Arg != "enforce" || p[1].From != "192.0.2.1" {
+		t.Fatalf("очередь: %+v", p)
+	}
+	// Название.
+	if l := loc(post("/servers/vpn/label", "label=VPN+Германия", "")); !strings.Contains(l, "сохранено") {
+		t.Fatalf("название: %s", l)
+	}
+	w = httptest.NewRecorder()
+	r = httptest.NewRequest("GET", "/servers/vpn", nil)
+	r.AddCookie(c)
+	h.ServeHTTP(w, r)
+	if body := w.Body.String(); w.Code != 200 || !strings.Contains(body, "VPN Германия") || !strings.Contains(body, "Журнал команд") || !strings.Contains(body, "отправлено, ждёт сервер") {
+		t.Fatalf("страница сервера: %d", w.Code)
+	}
+	w = httptest.NewRecorder()
+	r = httptest.NewRequest("GET", "/", nil)
+	r.AddCookie(c)
+	h.ServeHTTP(w, r)
+	if body := w.Body.String(); w.Code != 200 || !strings.Contains(body, `href="/servers/vpn"`) || !strings.Contains(body, "VPN Германия") {
+		t.Fatalf("обзор без карточки второго сервера: %d", w.Code)
+	}
+}
+
+func TestExecCommand(t *testing.T) {
+	s, e := setup(t)
+	e.Banner.FW = nopFW{}
+	cmd := func(kind, arg, ttl, from string) (string, error) {
+		return s.execCommand(bridge.Command{Kind: kind, Arg: arg, TTL: ttl, From: from, By: "owner"})
+	}
+	// Защиту не включаем, если нажавший не в белом списке этого сервера.
+	if _, err := cmd("mode", "enforce", "", "203.0.113.200"); err == nil || e.Enforcing() {
+		t.Fatal("защита включена для чужого адреса")
+	}
+	if _, err := cmd("mode", "enforce", "", "198.51.100.7"); err != nil || !e.Enforcing() {
+		t.Fatalf("защита: %v", err)
+	}
+	if _, err := cmd("ban", "203.0.113.9", "2h", ""); err != nil {
+		t.Fatalf("бан: %v", err)
+	}
+	if _, err := cmd("ban", "198.51.100.7", "", ""); err == nil {
+		t.Fatal("забанен адрес из белого списка")
+	}
+	if _, err := cmd("ban", "10.0.0.0/8", "", ""); err == nil {
+		t.Fatal("забанена сеть /8")
+	}
+	if _, err := cmd("unban", "203.0.113.9", "", ""); err != nil {
+		t.Fatalf("снять: %v", err)
+	}
+	if _, err := cmd("allow", "0.0.0.0/0", "", ""); err == nil {
+		t.Fatal("весь мир в белом списке")
+	}
+	if _, err := cmd("allow", "203.0.113.0/24", "", ""); err != nil {
+		t.Fatalf("белый список: %v", err)
+	}
+	if _, err := cmd("mode", "observe", "", ""); err != nil || e.Enforcing() {
+		t.Fatalf("наблюдение: %v", err)
+	}
+	if _, err := cmd("shell", "id", "", ""); err == nil {
+		t.Fatal("неизвестная команда выполнена")
 	}
 }
