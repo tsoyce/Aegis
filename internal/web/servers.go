@@ -166,6 +166,7 @@ type serverCard struct {
 	Stale   bool
 	From    string
 	Control map[string]bool
+	NodeURL string // v0.8.1: адрес панели этого сервера через основную
 }
 
 // Title — как сервер называется на экране.
@@ -195,7 +196,7 @@ func (s *Server) peerCards() []serverCard {
 	labels := s.Bridge.Labels()
 	var out []serverCard
 	for _, p := range s.Bridge.List() {
-		c := serverCard{Name: p.Name, Label: labels[p.Name], Stale: p.Stale, Control: map[string]bool{}}
+		c := serverCard{Name: p.Name, Label: labels[p.Name], Stale: p.Stale, Control: map[string]bool{}, NodeURL: s.NodeURL(p.Name)}
 		if p.Seen != nil {
 			snap := p.Seen.Snap
 			c.Snap, c.Seen, c.From = &snap, p.Seen.Received, p.Seen.From
