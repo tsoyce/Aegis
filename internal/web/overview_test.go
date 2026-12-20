@@ -96,7 +96,8 @@ func pwLogin(t *testing.T, h http.Handler) *http.Cookie {
 // щит на обзоре возвращает на обзор.
 func TestSections(t *testing.T) {
 	s, _ := setup(t)
-	if sec, tabs := s.nav("bans"); sec != "protect" || len(tabs) != 4 || !tabs[1].On || tabs[1].Href != "/bans" {
+	// v0.7: с экраном «Опыт» у «Защиты» пятая вкладка.
+	if sec, tabs := s.nav("bans"); sec != "protect" || len(tabs) != 5 || !tabs[1].On || tabs[1].Href != "/bans" || tabs[4].Href != "/learn" {
 		t.Errorf("баны: %s %+v", sec, tabs)
 	}
 	if sec, tabs := s.nav("server"); sec != "servers" || !tabs[0].On {

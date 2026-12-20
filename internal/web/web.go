@@ -58,6 +58,7 @@ type Server struct {
 	// v0.6.1 «Мост»: приём снимков (основная панель) и отправка (второй сервер).
 	Bridge *bridge.Receiver
 	Sender *bridge.Sender
+	Relay  *bridge.Relay // v0.7 «Общий опыт»: улики для раздачи серверам
 	f2b    f2bCache
 
 	t      map[string]*template.Template
@@ -83,6 +84,14 @@ func New(e *engine.Engine) (*Server, error) {
 		}
 		s.Sender.Exec = s.execCommand
 		s.Sender.DonePath = filepath.Join(e.Cfg.DataDir, "bridge_done.json")
+		if e.Cfg.Bridge.Intel {
+			s.Sender.TakeIntel = func() []bridge.Intel { return toIntel(e.Learn.TakeIntel(bridge.MaxIntel)) }
+			s.Sender.IntelBack = func(xs []bridge.Intel) { e.Learn.IntelBack(fromIntel(xs)) }
+			s.Sender.OnIntel = func(xs []bridge.Intel) { e.Learn.Sighted(fromIntel(xs)) }
+		}
+	}
+	if s.Bridge.Enabled() && e.Cfg.Bridge.Intel {
+		s.Relay = bridge.NewRelay()
 	}
 	key, err := panelKey(e.Cfg.DataDir)
 	if err != nil {
@@ -119,7 +128,18 @@ func New(e *engine.Engine) (*Server, error) {
 		"levelname": levelName,
 		"dur":       func(d time.Duration) string { return engineHuman(d) },
 		"isnet":     func(s string) bool { return strings.Contains(s, "/") },
-		"pair":      func(k, v string) map[string]string { return map[string]string{"K": k, "V": v} },
+		"mul100":    func(v float64) float64 { return v * 100 },
+		// v0.7: «=/путь» — точное правило; на экране — путь и пометка.
+		"rulename": func(r string) string { return strings.TrimPrefix(r, "=") },
+		"exact":    func(r string) bool { return strings.HasPrefix(r, "=") },
+		"join": func(xs []string) string {
+			out := make([]string, 0, len(xs))
+			for _, x := range xs {
+				out = append(out, strings.TrimPrefix(x, "p:"))
+			}
+			return strings.Join(out, " ")
+		},
+		"pair": func(k, v string) map[string]string { return map[string]string{"K": k, "V": v} },
 		// v0.6.1: экран «Серверы».
 		"gib": func(v uint64) string { return fmt.Sprintf("%.1f", float64(v)/(1<<30)) },
 		"mib": func(v uint64) string { return strconv.FormatUint(v>>20, 10) },
@@ -188,6 +208,8 @@ func (s *Server) Panel() http.Handler {
 	m.HandleFunc("GET /bots", s.auth(s.botsPage))
 	m.HandleFunc("POST /bots", s.auth(s.csrf(s.botsSave)))
 	m.HandleFunc("GET /health", s.auth(s.healthPage))
+	m.HandleFunc("GET /learn", s.auth(s.learnPage))
+	m.HandleFunc("POST /learn", s.auth(s.csrf(s.learnAction)))
 	m.HandleFunc("GET /allow", s.auth(s.allowPage))
 	m.HandleFunc("POST /allow", s.auth(s.csrf(s.allowAdd)))
 	m.HandleFunc("GET /audit", s.auth(s.auditPage))
@@ -226,7 +248,10 @@ func (s *Server) Control() http.Handler {
 	m.HandleFunc("POST /v1/check", s.apiCheck)
 	// v0.5: слой «Опыт».
 	m.HandleFunc("GET /api/learn", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"status": s.E.Learn.Status(time.Now()), "top": s.E.Learn.Top(15)})
+		now := time.Now()
+		writeJSON(w, 200, map[string]any{"status": s.E.Learn.Status(now), "top": s.E.Learn.Top(15),
+			"frozen": s.E.Learn.Frozen(), "siege": s.E.Learn.SiegeInfo(now), "campaigns": s.E.Learn.Campaigns(),
+			"proposals": s.E.Proposals()})
 	})
 	m.HandleFunc("GET /api/learn/ip/{ip}", func(w http.ResponseWriter, r *http.Request) {
 		ip, err := netip.ParseAddr(r.PathValue("ip"))
@@ -1411,6 +1436,15 @@ func (s *Server) check(ip netip.Addr, ua string) checkResp {
 		c.Advice = "deny"
 	case sn.Level == score.Limit || sn.Level == score.Watch || sn.BotOK == bots.Fake:
 		c.Advice = "step_up"
+	case sn.Learn.Live >= learnStepUp:
+		// v0.7: опыт в совете или бою узнал схему прошлых атак — сайт
+		// спрашивает капчу раньше, чем адрес наберёт счёт поведением.
+		c.Advice = "step_up"
+		for _, r := range sn.Learn.Reasons {
+			if r.Mode == "advise" || r.Mode == "active" {
+				c.Reasons = append(c.Reasons, fmt.Sprintf("опыт: %s (+%.0f)", r.Text, r.Points))
+			}
+		}
 	default:
 		c.Advice = "allow"
 	}

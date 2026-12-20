@@ -2,6 +2,7 @@ package learn
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"math"
 	"net/netip"
@@ -30,8 +31,31 @@ func (l *Learner) Load(now time.Time) error {
 	if err != nil {
 		return err
 	}
+	hours, err := l.Store.LearnHours(now.Add(-siegeKeep * time.Hour))
+	if err != nil {
+		return err
+	}
+	var seeded []store.LearnHour
+	if len(hours) == 0 {
+		// v0.7, первый запуск: норму осады берём из сырых событий, чтобы не
+		// ждать трое суток. Часы без событий в базе — тоже часы (ноль).
+		hours, _ = l.Store.AttackHours(now.Add(-siegeKeep*time.Hour), now)
+		if len(hours) > 0 {
+			var full []store.LearnHour
+			at := map[int64]int{}
+			for _, h := range hours {
+				at[h.Hour] = h.N
+			}
+			for h := hours[0].Hour; h < hourOf(now); h++ {
+				full = append(full, store.LearnHour{Hour: h, N: at[h]})
+			}
+			hours, seeded = full, full
+		}
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.siege.load(hours, now)
+	l.siege.outH = append(l.siege.outH, seeded...)
 	for _, f := range fs {
 		l.feats[f.Key] = &feature{bad: f.Bad, seen: f.Seen, good: f.Good, hosting: f.Hosting, pts: f.Pts}
 	}
@@ -55,6 +79,10 @@ func (l *Learner) Load(now time.Time) error {
 			l.bans[ip] = append(l.bans[ip], lb.At)
 		case !lb.Bad && lb.Weight >= 0.8:
 			l.safe[ip] = lb.Source
+		case lb.Bad && strings.HasPrefix(lb.Source, "peer:") && now.Sub(lb.At) <= sightedFor:
+			if old, ok := l.sighted[ip]; !ok || lb.At.After(old.At) {
+				l.sighted[ip] = Sighting{IP: lb.IP, At: lb.At, Server: strings.TrimPrefix(lb.Source, "peer:")}
+			}
 		}
 	}
 	return nil
@@ -94,14 +122,17 @@ func (l *Learner) NextSleep(now time.Time) time.Time {
 
 // SleepStats — итог одной ночи.
 type SleepStats struct {
-	Model    int           `json:"model"`
-	Labels   int           `json:"labels"`
-	Bad      int           `json:"bad"`
-	Good     int           `json:"good"`
-	Voters   int           `json:"voters"`
-	Features int           `json:"features"`
-	Active   int           `json:"active_keys"`
-	Took     time.Duration `json:"took"`
+	Model    int `json:"model"`
+	Labels   int `json:"labels"`
+	Bad      int `json:"bad"`
+	Good     int `json:"good"`
+	Voters   int `json:"voters"`
+	Features int `json:"features"`
+	Active   int `json:"active_keys"`
+	// v0.7
+	Campaigns int           `json:"campaigns"`
+	Frozen    string        `json:"frozen,omitempty"`
+	Took      time.Duration `json:"took"`
 }
 
 type lab struct {
@@ -268,12 +299,30 @@ func (l *Learner) Sleep(now time.Time) SleepStats {
 		vote(ip, l.ips[ip].keys(), nil)
 	}
 	st.Voters = len(ipsL) + len(rest)
+	// 3а. v0.7: кампании — по гостям суток, до уборки памяти.
+	var camps []Campaign
+	if l.Cfg.Mode(DetCampaign) != ModeOff {
+		camps = l.campaigns(labs, now)
+	}
+	st.Campaigns = 0
+	for _, c := range camps {
+		if c.P > 0 {
+			st.Campaigns++
+		}
+	}
 	// 4. Баллы: не больше MaxStep за ночь в любую сторону.
+	shared := map[string]bool{}
+	for _, n := range l.Cfg.SharedASNs {
+		shared[kASN+"AS"+itoa(n)] = true
+	}
 	for k, f := range l.feats {
 		if f.bad > f.seen {
 			f.bad = f.seen
 		}
 		t := target(k, f, l.Cfg.NMin)
+		if shared[k] {
+			t = 0 // общая сеть (CDN, облако-прокси): ASN целиком не чернеет
+		}
 		n := math.Max(f.pts-l.Cfg.MaxStep, math.Min(f.pts+l.Cfg.MaxStep, t))
 		if n < 0.05 {
 			n = 0
@@ -302,16 +351,18 @@ func (l *Learner) Sleep(now time.Time) SleepStats {
 		}
 	}
 	// 5. Новый снимок.
-	m := Model{Version: l.model.Version + 1, At: now, Points: map[string]Point{}}
+	m := Model{Version: l.model.Version + 1, At: now, Points: map[string]Point{}, Campaigns: camps,
+		NextCamp: l.model.NextCamp, Frozen: l.guard(now)}
 	for k, f := range l.feats {
 		if f.pts >= 0.5 {
 			m.Points[k] = Point{P: round1(f.pts), Bad: round1(f.bad), Seen: round1(f.seen), Good: round1(f.good)}
 		}
 	}
 	l.model = m
-	st.Model, st.Features, st.Active = m.Version, len(l.feats), len(m.Points)
+	st.Model, st.Features, st.Active, st.Frozen = m.Version, len(l.feats), len(m.Points), m.Frozen
 	// 6. Уборка памяти.
 	l.pruneVisitors(now.Add(-24 * time.Hour))
+	l.pruneSighted(now)
 	for ip, ts := range l.bans {
 		var k []time.Time
 		for _, t := range ts {
@@ -365,6 +416,43 @@ func (l *Learner) Sleep(now time.Time) SleepStats {
 	l.mu.Unlock()
 	st.Took = time.Since(start)
 	return st
+}
+
+// guard — v0.7: страж качества. Совет и бой допустимы, только пока опыт
+// держит пороги «совета» из docs/LEARNING.md: ни одного своего среди
+// поднятых и подтверждённость ≥95% (когда поднятых ≥50). Иначе — заморозка:
+// в счёт опыт не идёт, тень работает. Зовущий держит mu.
+func (l *Learner) guard(now time.Time) string {
+	from := now.Add(-14 * 24 * time.Hour)
+	var sh []store.LearnShadow
+	var ls []store.LearnLabel
+	switch {
+	case l.Store != nil:
+		var err1, err2 error
+		sh, err1 = l.Store.LearnShadows(from)
+		ls, err2 = l.Store.LearnLabels(from.Add(-24*time.Hour), false)
+		if err1 != nil || err2 != nil {
+			return "метрики не читаются"
+		}
+		ls = append(ls, l.outL...)
+		sh = append(sh, l.outS...)
+	case l.Keep:
+		sh, ls = l.KeptS, l.KeptL
+	default:
+		return ""
+	}
+	return Verdict(Compute(sh, ls, from, now))
+}
+
+// Verdict — почему совет и бой заморожены ("" — можно).
+func Verdict(m Metrics) string {
+	switch {
+	case m.FalseSafe > 0:
+		return fmt.Sprintf("поднят свой адрес (%d за 14 дней)", m.FalseSafe)
+	case m.Raised >= 50 && m.Precision < 0.95:
+		return fmt.Sprintf("подтверждённость %.0f%% ниже 95%%", m.Precision*100)
+	}
+	return ""
 }
 
 // target — баллы признака по счётчикам.

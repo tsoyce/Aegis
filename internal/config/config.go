@@ -141,6 +141,10 @@ type Config struct {
 		Control []string `toml:"control"`
 		// Основная панель: от кого принимать снимки.
 		Peers []BridgePeer `toml:"peers"`
+		// v0.7 «Общий опыт»: обмениваться уликами (жёсткие и ручные плохие
+		// метки) с другими серверами. По умолчанию — да; false с любой
+		// стороны — эта сторона улик не шлёт и не берёт.
+		Intel bool `toml:"intel"`
 	} `toml:"bridge"`
 
 	// v0.6.1: соседство с fail2ban.
@@ -165,6 +169,7 @@ func Default() Config {
 	c.Web.Logs = []string{"/etc/nginx/vhost_logs/*_access", "/var/log/nginx/*access.log"}
 	c.Web.SiteFrom = `([^/]+?)[._-](?:ssl[._-])?access(?:\.log)?$`
 	c.Web.Scanner = score.DefaultScanner
+	c.Bridge.Intel = true
 	c.Web.RateMin = 240
 	c.Web.Max404 = 40
 	c.Score.HalfLife = Duration{time.Hour}

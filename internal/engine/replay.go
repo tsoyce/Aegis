@@ -29,10 +29,43 @@ type ReplayResult struct {
 	Top      []learn.TopFeature
 	Bad      int
 	Good     int
+	// v0.7
+	Campaigns []learn.Campaign
+	Sieges    int
+	Proposals []Proposal
+	// WithProposals — тот же повтор, как если бы все предложения приняли.
+	WithProposals *learn.Metrics
 }
 
-// Replay прогоняет события с since по now.
-func Replay(cfg config.Config, st *store.Store, since, now time.Time) (ReplayResult, error) {
+// Replay прогоняет события с since по now. v0.7: с правилами сканеров из
+// конфига и принятыми в панели; whatIf — ещё раз, будто приняты и все
+// предложения опыта: так видно, сколько точности они дадут, до щелчка.
+func Replay(cfg config.Config, st *store.Store, since, now time.Time, whatIf bool) (ReplayResult, error) {
+	if rs, err := st.RulePaths(); err == nil {
+		for _, r := range rs {
+			if r.State == "accept" {
+				cfg.Web.Scanner = append(append([]string{}, cfg.Web.Scanner...), r.Path)
+			}
+		}
+	}
+	r, err := replay(cfg, st, since, now)
+	if err != nil || !whatIf || len(r.Proposals) == 0 {
+		return r, err
+	}
+	c2 := cfg
+	c2.Web.Scanner = append([]string{}, cfg.Web.Scanner...)
+	for _, p := range r.Proposals {
+		c2.Web.Scanner = append(c2.Web.Scanner, p.Rule)
+	}
+	r2, err := replay(c2, st, since, now)
+	if err != nil {
+		return r, err
+	}
+	r.WithProposals = &r2.Metrics
+	return r, nil
+}
+
+func replay(cfg config.Config, st *store.Store, since, now time.Time) (ReplayResult, error) {
 	c := cfg
 	c.Learn.Enabled = true
 	c.Telegram.Token = ""
@@ -48,6 +81,8 @@ func Replay(cfg config.Config, st *store.Store, since, now time.Time) (ReplayRes
 		}
 	}
 	e.Learn.Keep = true
+	r := ReplayResult{From: since, To: now}
+	e.Learn.OnSiege = func(bool, int, float64, bool) { r.Sieges++ }
 	// Ручные снятия банов — метки «ошибка», расставим по времени.
 	type lift struct {
 		at time.Time
@@ -63,7 +98,6 @@ func Replay(cfg config.Config, st *store.Store, since, now time.Time) (ReplayRes
 	}
 	sort.Slice(lifts, func(i, j int) bool { return lifts[i].at.Before(lifts[j].at) })
 
-	r := ReplayResult{From: since, To: now}
 	var cur time.Time
 	e.Now = func() time.Time { return cur }
 	ips := map[string]bool{}
@@ -107,6 +141,8 @@ func Replay(cfg config.Config, st *store.Store, since, now time.Time) (ReplayRes
 	r.IPs = len(ips)
 	r.Metrics = learn.Compute(e.Learn.KeptS, e.Learn.KeptL, since, now)
 	r.Top = e.Learn.Top(15)
+	r.Campaigns = e.Learn.Campaigns()
+	r.Proposals = e.Proposals()
 	seen := map[string]bool{}
 	for _, l := range e.Learn.KeptL {
 		if seen[l.IP] {
@@ -140,6 +176,26 @@ func (r ReplayResult) Print(w io.Writer) {
 		for _, t := range r.Top {
 			fmt.Fprintf(w, "  +%-4.0f %s\n", t.P, t.Text)
 		}
+	}
+	fmt.Fprintf(w, "\nКампании: %d, осад: %d\n", len(r.Campaigns), r.Sieges)
+	for i, c := range r.Campaigns {
+		if i == 8 {
+			break
+		}
+		kind := fmt.Sprintf("+%.0f", c.P)
+		if c.Blind {
+			kind = "без меток"
+		}
+		fmt.Fprintf(w, "  К-%d %s: %.0f адресов, %d сетей, плохих %.0f, 4xx %.0f%%, путей %d\n", c.ID, kind, c.Size, c.Nets, c.Bad, c.Miss*100, len(c.Paths))
+	}
+	if len(r.Proposals) > 0 {
+		fmt.Fprintf(w, "\nПредложения правил: %d\n", len(r.Proposals))
+		for _, p := range r.Proposals {
+			fmt.Fprintf(w, "  %-32s %s\n", p.Rule, p.Text)
+		}
+	}
+	if m2 := r.WithProposals; m2 != nil {
+		fmt.Fprintf(w, "Если принять все: подтверждённость %s (сейчас %s), ложные на своих %d\n", pct(m2.Precision), pct(m.Precision), m2.FalseSafe)
 	}
 	fmt.Fprintf(w, "\nПороги для «совета»: подтверждённость ≥95%%, ложных на своих 0, на стаже ≤0,5%%.\n")
 }

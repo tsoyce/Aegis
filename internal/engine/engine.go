@@ -141,6 +141,23 @@ func New(cfg config.Config, st *store.Store, fw ban.Firewall) (*Engine, error) {
 			log.Printf("опыт: загрузка: %v", err)
 		}
 	}
+	// v0.7 «осада»: вес «сеть хостинга» ×2, пока она идёт и детектор в бою.
+	e.Scorer.DCBoost = func(t time.Time) float64 {
+		if _, active := e.Learn.Siege(t); active {
+			return 2
+		}
+		return 1
+	}
+	e.Learn.OnSiege = func(on bool, k int, norm float64, active bool) {
+		txt := learn.SiegeText(k, norm, active)
+		log.Printf("опыт: %s", txt)
+		e.Notify.Now("⚔ " + txt)
+		e.hook("siege", map[string]any{"attackers": k, "norm": norm, "active": active})
+	}
+	// v0.7: принятые предложения опыта — в правила сканеров.
+	if st != nil {
+		e.applyRulePaths()
+	}
 	e.Hooks = &notify.Webhooks{}
 	for _, h := range cfg.Webhook {
 		hk := notify.Hook{URL: h.URL, Secret: h.Secret, Events: map[string]bool{}}
@@ -309,8 +326,11 @@ func (e *Engine) Run(ctx context.Context) {
 			if e.Learn.Due(e.Now()) {
 				go func() {
 					st := e.Learn.Sleep(e.Now())
-					log.Printf("опыт: сон — модель %d, меток %d (плохих %d, хороших %d), голосов %d, признаков %d, действует %d, за %s",
-						st.Model, st.Labels, st.Bad, st.Good, st.Voters, st.Features, st.Active, st.Took.Round(time.Millisecond))
+					log.Printf("опыт: сон — модель %d, меток %d (плохих %d, хороших %d), голосов %d, признаков %d, действует %d, кампаний %d, за %s",
+						st.Model, st.Labels, st.Bad, st.Good, st.Voters, st.Features, st.Active, st.Campaigns, st.Took.Round(time.Millisecond))
+					if st.Frozen != "" {
+						log.Printf("опыт: совет и бой заморожены — %s", st.Frozen)
+					}
 				}()
 			}
 		}
@@ -344,8 +364,16 @@ func (e *Engine) Handle(ev event.Event) {
 	if ev.Kind == event.SSHAccepted {
 		e.login(ev, own)
 	}
-	// v0.5: опыт — в тени: считает «добавил бы», в счёт не идёт.
+	// Опыт: детекторы в тени только считают «добавил бы»; v0.7 — детекторы
+	// в совете и бою добавляют live к счёту (не больше Cap: в одиночку не банит).
 	e.Learn.Observe(ev, own, sc)
+	var live float64
+	if st != nil {
+		if sc > 0 {
+			e.Learn.Attack(ev.IP, now) // v0.7: норма часа для «осады»
+		}
+		live = e.Learn.Live(ev.IP)
+	}
 	if st != nil && sc > 0 {
 		for _, k := range hardReasons {
 			if st.Has(k) {
@@ -370,13 +398,17 @@ func (e *Engine) Handle(ev event.Event) {
 		}
 	}
 
+	total := sc
+	if live > 0 {
+		total = min(100, sc+live)
+	}
 	if st != nil {
 		e.dirty[ev.IP]++
-		if e.Scorer.Level(sc) == score.Ban {
-			e.decide(st, now, sc)
+		if e.Scorer.Level(total) == score.Ban {
+			e.decideLive(st, now, total, live)
 		}
 	}
-	e.record(ev, b, st, int(sc+0.5))
+	e.record(ev, b, st, int(total+0.5))
 }
 
 // hardReasons — причины, которые сами по себе доказывают злой умысел:
@@ -435,8 +467,13 @@ func (e *Engine) login(ev event.Event, own bool) {
 	}
 }
 
-// decide — бан (или запись «был бы бан» в режиме наблюдения).
-func (e *Engine) decide(st *score.State, now time.Time, sc float64) {
+// decide — бан по правилам (или запись «был бы бан» в режиме наблюдения).
+func (e *Engine) decide(st *score.State, now time.Time, sc float64) { e.decideLive(st, now, sc, 0) }
+
+// decideLive — бан, где live баллов из sc дал опыт (v0.7). С вкладом опыта
+// срок — первая ступень лестницы даже для рецидива, а если опыт решил
+// больше трети, бан не станет меткой: опыт не учится на своих решениях.
+func (e *Engine) decideLive(st *score.State, now time.Time, sc, live float64) {
 	ip := st.IP
 	e.mu.Lock()
 	until, ok := e.banned[ip]
@@ -449,10 +486,16 @@ func (e *Engine) decide(st *score.State, now time.Time, sc float64) {
 		prev = e.Store.BanCount(ip.String(), now.Add(-e.Policy.Memory))
 	}
 	ttl := e.Policy.Next(prev)
+	if live > 0 {
+		ttl = e.Policy.Next(0)
+	}
 	reasons := e.Scorer.Reasons(st, now)
 	var parts []string
 	for _, r := range reasons {
 		parts = append(parts, fmt.Sprintf("%s (+%.0f)", r.Text, r.Points))
+	}
+	if live > 0 {
+		parts = append(parts, fmt.Sprintf("опыт (+%.0f)", live))
 	}
 	reason := strings.Join(parts, "; ")
 	applied, err := e.Banner.Ban(ip, ttl)
@@ -471,8 +514,7 @@ func (e *Engine) decide(st *score.State, now time.Time, sc float64) {
 	if applied {
 		verb = "бан"
 	}
-	// Опыт в v0.5 в счёт не входит: его доля в решении — 0.
-	e.Learn.Banned(ip, 0, now)
+	e.Learn.Banned(ip, live/sc, now)
 	e.Notify.Digest(fmt.Sprintf("%s %s на %s: %s", verb, ip, human(ttl), first(parts)))
 	e.hook("ban", map[string]any{"ip": ip.String(), "ttl_s": int(ttl.Seconds()), "score": int(sc + 0.5), "reason": reason, "applied": applied})
 	e.crowdAdd(ip, now)
@@ -757,6 +799,9 @@ func (e *Engine) IPSnapshot(ip netip.Addr) Snapshot {
 		return s
 	}
 	sc := e.Scorer.Score(st, now)
+	if s.Own == "" && s.Learn.Live > 0 {
+		sc = min(100, sc+s.Learn.Live) // v0.7: совет и бой опыта — в счёте
+	}
 	s.Score, s.Level = int(sc+0.5), e.Scorer.Level(sc)
 	s.Reasons = e.Scorer.Reasons(st, now)
 	s.Bot, s.BotOK, s.Hits = st.Bot, st.BotOK, st.Hits

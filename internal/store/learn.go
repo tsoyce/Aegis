@@ -47,7 +47,146 @@ CREATE TABLE IF NOT EXISTS learn_models (
 	at INTEGER NOT NULL,
 	body TEXT NOT NULL
 );
+
+-- v0.7: различные атакующие адреса по часам (норма для «осады»).
+CREATE TABLE IF NOT EXISTS learn_hours (
+	hour INTEGER PRIMARY KEY,    -- unix/3600
+	n INTEGER NOT NULL
+);
+
+-- v0.7: предложения правил — пути сканеров, которые опыт нашёл сам.
+-- state: accept — путь в правилах, reject — больше не предлагать.
+CREATE TABLE IF NOT EXISTS rule_paths (
+	path TEXT PRIMARY KEY,
+	state TEXT NOT NULL,
+	at INTEGER NOT NULL,
+	who TEXT NOT NULL DEFAULT '',
+	note TEXT NOT NULL DEFAULT ''
+);
 `
+
+// LearnHour — атакующих адресов за час.
+type LearnHour struct {
+	Hour int64
+	N    int
+}
+
+// LearnWriteHours — часы истории осады.
+func (s *Store) LearnWriteHours(hs []LearnHour) error {
+	for _, h := range hs {
+		if _, err := s.DB.Exec(`INSERT OR REPLACE INTO learn_hours(hour,n) VALUES(?,?)`, h.Hour, h.N); err != nil {
+			return err
+		}
+	}
+	if len(hs) > 0 {
+		_, err := s.DB.Exec(`DELETE FROM learn_hours WHERE hour<?`, hs[len(hs)-1].Hour-30*24)
+		return err
+	}
+	return nil
+}
+
+// LearnHours — часы истории с since.
+func (s *Store) LearnHours(since time.Time) ([]LearnHour, error) {
+	rows, err := s.DB.Query(`SELECT hour,n FROM learn_hours WHERE hour>=? ORDER BY hour`, since.Unix()/3600)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []LearnHour
+	for rows.Next() {
+		var h LearnHour
+		if err := rows.Scan(&h.Hour, &h.N); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+// AttackHours — история осады из сырых событий: различные адреса со счётом
+// > 0 по часам. Нужна на первом запуске v0.7, пока своей истории нет.
+func (s *Store) AttackHours(since, before time.Time) ([]LearnHour, error) {
+	rows, err := s.DB.Query(`SELECT ts/3600000 AS h, COUNT(DISTINCT ip) FROM events WHERE ts>=? AND ts<? AND score>0 GROUP BY h ORDER BY h`,
+		ms(since), ms(before.Truncate(time.Hour)))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []LearnHour
+	for rows.Next() {
+		var h LearnHour
+		if err := rows.Scan(&h.Hour, &h.N); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+// RulePath — решение человека о предложенном пути.
+type RulePath struct {
+	Path  string
+	State string // accept | reject
+	At    time.Time
+	Who   string
+	Note  string
+}
+
+// SetRulePath — принять или отклонить путь; пустой state — забыть решение.
+func (s *Store) SetRulePath(r RulePath) error {
+	if r.State == "" {
+		_, err := s.DB.Exec(`DELETE FROM rule_paths WHERE path=?`, r.Path)
+		return err
+	}
+	_, err := s.DB.Exec(`INSERT OR REPLACE INTO rule_paths(path,state,at,who,note) VALUES(?,?,?,?,?)`,
+		r.Path, r.State, ms(r.At), r.Who, clip(r.Note, 500))
+	return err
+}
+
+// RulePaths — все решения о путях, новые сверху.
+func (s *Store) RulePaths() ([]RulePath, error) {
+	rows, err := s.DB.Query(`SELECT path,state,at,who,note FROM rule_paths ORDER BY at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RulePath
+	for rows.Next() {
+		var r RulePath
+		var at int64
+		if err := rows.Scan(&r.Path, &r.State, &at, &r.Who, &r.Note); err != nil {
+			return nil, err
+		}
+		r.At = fromMS(at)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// LearnModel — снимок модели по версии (для отката).
+func (s *Store) LearnModel(version int) ([]byte, time.Time, error) {
+	var at int64
+	var body string
+	err := s.DB.QueryRow(`SELECT at,body FROM learn_models WHERE version=?`, version).Scan(&at, &body)
+	return []byte(body), fromMS(at), err
+}
+
+// LearnVersions — сохранённые версии снимков, новые сверху.
+func (s *Store) LearnVersions() ([]int, error) {
+	rows, err := s.DB.Query(`SELECT version FROM learn_models ORDER BY version DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int
+	for rows.Next() {
+		var v int
+		if rows.Scan(&v) == nil {
+			out = append(out, v)
+		}
+	}
+	return out, rows.Err()
+}
 
 // LearnLabel — метка из независимого источника.
 type LearnLabel struct {

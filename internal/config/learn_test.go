@@ -6,8 +6,9 @@ import (
 	"testing"
 )
 
-// v0.5: частичная секция [learn.detectors] не стирает остальные детекторы,
-// а режимы совета и боя в v0.5 отклоняются.
+// v0.5: частичная секция [learn.detectors] не стирает остальные детекторы.
+// v0.7: совет и бой допустимы, неизвестные режимы и детекторы — нет; у осады
+// совета не бывает.
 func TestLearnSection(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "a.toml")
@@ -19,9 +20,15 @@ func TestLearnSection(t *testing.T) {
 	if !c.Learn.Enabled || c.Learn.Mode("client") != "off" || c.Learn.Mode("paths") != "shadow" || c.Learn.Cap != 35 {
 		t.Fatalf("learn: %+v", c.Learn)
 	}
-	os.WriteFile(p, []byte("[learn.detectors]\npaths = \"active\"\n"), 0o600)
-	if _, err := Load(p); err == nil {
-		t.Fatal("active в v0.5 должен отклоняться")
+	os.WriteFile(p, []byte("[learn.detectors]\npaths = \"active\"\nnets = \"advise\"\nsiege = \"active\"\n"), 0o600)
+	if c, err := Load(p); err != nil || c.Learn.Mode("paths") != "active" || c.Learn.Mode("campaign") != "shadow" {
+		t.Fatalf("совет и бой: %v %+v", err, c.Learn)
+	}
+	for _, bad := range []string{"paths = \"boom\"", "siege = \"advise\"", "rhythm = \"shadow\""} {
+		os.WriteFile(p, []byte("[learn.detectors]\n"+bad+"\n"), 0o600)
+		if _, err := Load(p); err == nil {
+			t.Fatalf("%s должен отклоняться", bad)
+		}
 	}
 	os.WriteFile(p, []byte("[learn]\ncap = 80\n"), 0o600)
 	if _, err := Load(p); err == nil {
