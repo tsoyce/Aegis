@@ -3,6 +3,7 @@ package web
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -89,4 +90,67 @@ func pwLogin(t *testing.T, h http.Handler) *http.Cookie {
 		t.Fatal("нет сессии")
 	}
 	return c[0]
+}
+
+// v0.6.3: разделы и вкладки строятся по странице; белый список — на своём экране;
+// щит на обзоре возвращает на обзор.
+func TestSections(t *testing.T) {
+	s, _ := setup(t)
+	// v0.7: с экраном «Опыт» у «Защиты» пятая вкладка.
+	if sec, tabs := s.nav("bans"); sec != "protect" || len(tabs) != 5 || !tabs[1].On || tabs[1].Href != "/bans" || tabs[4].Href != "/learn" {
+		t.Errorf("баны: %s %+v", sec, tabs)
+	}
+	if sec, tabs := s.nav("server"); sec != "servers" || !tabs[0].On {
+		t.Errorf("сервер: %s %+v", sec, tabs)
+	}
+	if sec, _ := s.nav("ip"); sec != "events" {
+		t.Errorf("карточка адреса: %s", sec)
+	}
+	h := s.Panel()
+	c := pwLogin(t, h)
+	csrf := s.csrfToken(func() *http.Request { r := httptest.NewRequest("GET", "/", nil); r.AddCookie(c); return r }())
+	post := func(path, body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("POST", path, strings.NewReader(body+"&csrf="+csrf))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.AddCookie(c)
+		h.ServeHTTP(w, r)
+		return w
+	}
+	if w := post("/allow", "cidr=203.0.113.0/24&note=office"); w.Code != http.StatusSeeOther || !s.E.Allow.Prefixes()[len(s.E.Allow.Prefixes())-1].Contains(netip.MustParseAddr("203.0.113.5")) {
+		t.Errorf("белый список: %d %s", w.Code, w.Header().Get("Location"))
+	}
+	if w := post("/allow", "cidr=nonsense"); !strings.Contains(w.Header().Get("Location"), "/allow?m=") {
+		t.Errorf("мусор в белый список: %s", w.Header().Get("Location"))
+	}
+	if w := post("/mode", "do=observe&back=/"); !strings.HasPrefix(w.Header().Get("Location"), "/?m=") {
+		t.Errorf("щит на обзоре: %s", w.Header().Get("Location"))
+	}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("GET", "/allow", nil)
+	r.AddCookie(c)
+	h.ServeHTTP(w, r)
+	if !strings.Contains(w.Body.String(), "office") || !strings.Contains(w.Body.String(), `aria-current="page">Белый список`) {
+		t.Errorf("экран белого списка")
+	}
+}
+
+// v0.6.3: карточка адреса с историей отдаётся целиком. До 0.6.3 строка истории
+// (шаблон "row" в ip.html) обращалась к .Snap и падала на store.Row.
+func TestIPCardHistory(t *testing.T) {
+	s, _ := setup(t)
+	h := s.Panel()
+	c := pwLogin(t, h)
+	now := time.Now()
+	s.S.Batch([]store.Row{
+		{TS: now.Add(-time.Minute), IP: "203.0.113.9", Source: "ssh", Kind: "ssh_fail", User: "admin"},
+		{TS: now, IP: "203.0.113.9", Source: "web", Kind: "web_hit", Site: "shop.example", Path: "/.env", Status: 404},
+	}, nil)
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("GET", "/ip/203.0.113.9", nil)
+	r.AddCookie(c)
+	h.ServeHTTP(w, r)
+	if b := w.Body.String(); w.Code != 200 || !strings.Contains(b, "/.env") || strings.Contains(b, "can't evaluate") {
+		t.Fatalf("карточка адреса: %d %.300s", w.Code, b)
+	}
 }

@@ -130,12 +130,8 @@ func New(e *engine.Engine) (*Server, error) {
 		"isnet":     func(s string) bool { return strings.Contains(s, "/") },
 		"mul100":    func(v float64) float64 { return v * 100 },
 		// v0.7: «=/путь» — точное правило; на экране — путь и пометка.
-		"rulename": func(r string) string {
-			if strings.HasPrefix(r, "=") {
-				return r[1:] + " (точно, при 4xx)"
-			}
-			return r
-		},
+		"rulename": func(r string) string { return strings.TrimPrefix(r, "=") },
+		"exact":    func(r string) bool { return strings.HasPrefix(r, "=") },
 		"join": func(xs []string) string {
 			out := make([]string, 0, len(xs))
 			for _, x := range xs {
@@ -153,7 +149,9 @@ func New(e *engine.Engine) (*Server, error) {
 			}
 			return int((total - free) * 100 / total)
 		},
-		"load": func(v float64) string { return strconv.FormatFloat(v, 'f', 2, 64) },
+		"inc":     func(i int) int { return i + 1 },
+		"loadpct": func(v float64) int { return min(100, int(v*100)) }, // v0.6.3: доля одного ядра
+		"load":    func(v float64) string { return strconv.FormatFloat(v, 'f', 2, 64) },
 		// v0.3: код страны в ленте (пусто без баз гео).
 		"cc": func(ip string) string {
 			a, err := netip.ParseAddr(ip)
@@ -212,6 +210,9 @@ func (s *Server) Panel() http.Handler {
 	m.HandleFunc("GET /health", s.auth(s.healthPage))
 	m.HandleFunc("GET /learn", s.auth(s.learnPage))
 	m.HandleFunc("POST /learn", s.auth(s.csrf(s.learnAction)))
+	m.HandleFunc("GET /allow", s.auth(s.allowPage))
+	m.HandleFunc("POST /allow", s.auth(s.csrf(s.allowAdd)))
+	m.HandleFunc("GET /audit", s.auth(s.auditPage))
 	m.HandleFunc("GET /access", s.auth(s.accessPage))
 	m.HandleFunc("POST /access", s.auth(s.csrf(s.accessSet)))
 	m.HandleFunc("GET /mode", s.auth(s.modePage))
@@ -525,6 +526,7 @@ func (s *Server) ssoBackchannel(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, data map[string]any) {
 	data["Page"] = name
+	data["Sec"], data["Tabs"] = s.nav(name)
 	data["Version"] = Version
 	data["Observe"] = !s.E.Enforcing() && !s.E.Paused()
 	data["Paused"] = s.E.Paused()
@@ -602,6 +604,9 @@ func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 		topBots = topBots[:4]
 	}
 	s.render(w, r, "summary", map[string]any{
+		"Msg": r.URL.Query().Get("m"), "Enforcing": s.E.Enforcing(), "Own": ownViewer(s, r),
+		"AllowN": len(s.E.Allow.Prefixes()), "Steps": s.E.Policy.Steps,
+		"TopSSH": topBars(s.S.Top("ip", "source='ssh' AND kind='ssh_fail'", day, 5)), "BotBars": topBars(topBots, nil),
 		"Title": "Обзор", "Peers": s.peerCards(), "SelfName": s.E.Cfg.BridgeName(), "SelfTitle": s.serverTitle(s.E.Cfg.BridgeName()), "Fails": fails, "FailIPs": failIPs, "Invalid": inv,
 		"InBan": len(active), "LastHour": lastHour, "BanLabel": banLabel, "NewLogins": len(logins),
 		"Hourly": hourly, "MaxH": maxH, "Peak": peakHour(hourly, now),
@@ -802,14 +807,13 @@ type hrow struct {
 
 func (s *Server) healthPage(w http.ResponseWriter, r *http.Request) {
 	rows := s.healthRows(time.Now())
-	audit, _ := s.S.Audit(50)
 	bad := 0
 	for _, r := range rows {
 		if r.Bad {
 			bad++
 		}
 	}
-	s.render(w, r, "health", map[string]any{"Title": "Здоровье", "Rows": rows, "Bad": bad, "Audit": audit})
+	s.render(w, r, "health", map[string]any{"Title": "Здоровье", "Rows": rows, "Bad": bad})
 }
 
 // healthRows — v0.6: проверки «Здоровья» отдельно от страницы: те же строки
@@ -1180,7 +1184,11 @@ func (s *Server) modeSet(w http.ResponseWriter, r *http.Request) {
 	if do := r.FormValue("do"); do != "" {
 		s.E.Audit(s.session(r).Sub, "mode", do, msg+" (адрес "+viewer(r).String()+")")
 	}
-	http.Redirect(w, r, "/mode?m="+urlq(msg), http.StatusSeeOther)
+	back := "/mode"
+	if r.FormValue("back") == "/" {
+		back = "/" // v0.6.3: щит на обзоре
+	}
+	http.Redirect(w, r, back+"?m="+urlq(msg), http.StatusSeeOther)
 }
 
 func (s *Server) modeLog(r *http.Request, mode string) {

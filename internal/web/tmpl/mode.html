@@ -1,33 +1,35 @@
 {{define "content"}}
-<h1>Режим</h1>
-{{with .Msg}}<p class="banner ok">{{.}}</p>{{end}}
-<div class="modecard card">
-  <div class="modestate {{if .Enforcing}}on{{end}}">
-    <span class="k">Сейчас</span>
-    <span class="v">{{if .Enforcing}}Защита включена{{else if .Paused}}Пауза после panic{{else}}Защита отключена{{end}}</span>
-    <span class="d">{{if .Enforcing}}Нарушители попадают в фаервол на срок по лестнице.{{else}}Aegis продолжает наблюдать: видит всех гостей и записывает, кого забанил бы, но в фаервол ничего не ставит.{{end}}</span>
+<header class="ph"><div><h1>Режим</h1><p class="sub">Рубильник защиты этого сервера. Наблюдение продолжается всегда, рубильник решает только, ставить ли баны в фаервол.</p></div></header>
+{{with .Msg}}<p class="banner ok">{{template "i" "check"}}<span>{{.}}</span></p>{{end}}
+<div class="card shield {{if .Paused}}paused{{else if .Enforcing}}on{{else}}off{{end}}">
+  <div class="state">
+    <span class="badge">{{if .Enforcing}}{{template "i" "shield"}}{{else}}{{template "i" "shield-off"}}{{end}}</span>
+    <div><span class="v">{{if .Enforcing}}Защита включена{{else if .Paused}}Пауза после panic{{else}}Защита отключена{{end}}</span>
+    <p class="mute">{{if .Enforcing}}Нарушители попадают в фаервол на срок по лестнице.{{else}}Aegis видит всех гостей и записывает, кого забанил бы, но в фаервол ничего не ставит.{{end}}</p></div>
   </div>
   {{if .Paused}}
   <form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn pri" name="do" value="resume">Снять паузу</button></form>
   {{else if .Enforcing}}
-  <form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn" name="do" value="observe">Отключить защиту</button></form>
-  <p class="note">Отключение сразу снимает все правила Aegis из фаервола. Наблюдение продолжается, записи о банах остаются.</p>
+  <form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn" name="do" value="observe">Отключить защиту</button><span class="mute small">Все правила Aegis сразу снимаются из фаервола, записи о банах остаются.</span></form>
   {{else}}
   <ul class="checks">
-    <li class="{{if .Own}}ok{{else}}bad{{end}}">Твой адрес {{.Viewer}} {{if .Own}}в белом списке ({{.Why}}){{else}}НЕ в белом списке: включать защиту нельзя{{end}}</li>
+    <li class="{{if .Own}}ok{{else}}bad{{end}}">Твой адрес {{.Viewer}} {{if .Own}}в белом списке ({{.Why}}){{else}}НЕ в белом списке: включать защиту нельзя. <a href="/allow">Добавить</a>{{end}}</li>
     <li>За сутки было бы {{.Day}} банов, сейчас действовало бы {{.Would}}</li>
-    <li>Сроки: {{range $i, $d := .Steps}}{{if $i}} → {{end}}{{dur $d}}{{end}}. Все баны истекают сами</li>
-    <li>Записи «был бы бан» из наблюдения в фаервол не попадут, только новые решения</li>
+    <li>Записи «был бы бан» в фаервол не попадут, только новые решения</li>
   </ul>
-  <form method="post" class="confirm">
+  <form method="post">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
-    <label><input type="checkbox" name="confirm" {{if not .Own}}disabled{{end}}> Понимаю: Aegis начнёт банить по-настоящему</label>
-    <button class="btn pri" name="do" value="enforce" {{if not .Own}}disabled{{end}}>Включить защиту</button>
+    <label class="check"><input type="checkbox" name="confirm" id="confirm" {{if not .Own}}disabled{{end}}> Понимаю: Aegis начнёт банить по-настоящему</label>
+    <button class="btn safe" name="do" value="enforce" {{if not .Own}}disabled{{end}}>{{template "i" "shield"}}Включить защиту</button>
   </form>
-  <p class="note">Аварийно с сервера: <code>aegis panic</code> снимает всё за доли секунды.</p>
   {{end}}
 </div>
-<h2>Белый список · никогда не банятся</h2>
-<div class="card list">{{range .Allow}}<div class="li"><span class="ip">{{.}}</span></div>{{end}}</div>
-<p class="note">Пороги счёта: наблюдать от {{.T.Watch}}, бан от {{.T.Ban}}. Добавить адрес: карточка адреса → «В белый список» или <code>aegis allow IP</code>.</p>
+<section class="grid" style="--min:280px">
+  <div class="card"><h2>Лестница сроков</h2>
+    <div class="list">{{range $i, $d := .Steps}}<div class="li"><span class="t">{{if eq $i 0}}первый{{else}}{{inc $i}}-й{{end}}</span><b class="grow">{{dur $d}}</b></div>{{end}}</div>
+    <p class="note" style="margin-top:8px">Каждый следующий бан того же адреса дольше прежнего.</p></div>
+  <div class="card"><h2>Пороги счёта</h2>
+    <div class="kv"><div><span>наблюдать от</span><b>{{.T.Watch}}</b></div><div><span>бан от</span><b>{{.T.Ban}}</b></div></div>
+    <p class="note" style="margin-top:12px">Аварийно с сервера: <code>aegis panic</code> снимает всё за доли секунды.</p></div>
+</section>
 {{end}}

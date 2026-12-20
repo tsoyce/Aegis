@@ -1,15 +1,12 @@
 {{define "content"}}
 <div class="login card">
-  <div class="brand sm">
-    <img src="/static/mark-hex.svg" alt="" class="brand-mark">
-    <div><h1 class="brand-name">Aegis</h1><span class="brand-sub">группа TSOY</span></div>
-  </div>
+  <div class="brand"><img src="/static/mark-hex.svg" alt=""><span><b>Aegis</b><small>страж серверов · группа TSOY</small></span></div>
   {{with .Error}}<p class="err">{{.}}</p>{{end}}
   {{with .SSO}}<a class="btn pri" href="/sso/start">Войти через {{.}}</a>{{end}}
   {{if .SSONotInstalled}}<p class="mute">Вход через SSO ещё не подключён: откройте ссылку установки портала из админки провайдера.</p>{{end}}
   {{if .Password}}
     {{if .SSO}}<details><summary class="mute">Войти паролем</summary>{{end}}
-    <form method="post" action="/login" class="pw">
+    <form method="post" action="/login" class="stack" style="gap:12px;margin-top:12px">
       <label>Пароль панели<input type="password" name="password" autocomplete="current-password" required {{if not .SSO}}autofocus{{end}}></label>
       <button class="btn{{if not .SSO}} pri{{end}}">Войти</button>
     </form>

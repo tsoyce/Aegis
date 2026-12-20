@@ -1,26 +1,31 @@
 {{define "content"}}
-<h1>Серверы</h1>
-{{if and (not .Peers) (not .Sender)}}<p class="banner">Здесь пока один сервер. Второй подключается мостом: на нём <code>[bridge] url</code> и секрет, здесь — <code>[[bridge.peers]]</code> с тем же секретом. Как — в docs/BRIDGE.md.</p>{{end}}
-{{with .Sender}}<p class="banner {{if .Err}}warn{{else}}ok{{end}}">Этот сервер шлёт снимки на {{.URL}}: {{if .Err}}ошибка — {{.Err}}{{else if .OK.IsZero}}ещё не отправлял{{else}}последний принят {{ago .OK}}{{end}}. Команды оттуда: {{with .Control}}{{range $i, $k := .}}{{if $i}}, {{end}}{{$k}}{{end}}{{else}}не принимает{{end}}.</p>{{end}}
-<div class="servers">
+<header class="ph"><div><h1>Серверы</h1><p class="sub">Где стоит Aegis. Вторые серверы присылают снимок раз в минуту и принимают команды отсюда.</p></div></header>
+{{if and (not .Peers) (not .Sender)}}<p class="banner">{{template "i" "server"}}<span>Здесь пока один сервер. Второй подключается мостом: на нём <code>[bridge] url</code> и секрет, здесь — <code>[[bridge.peers]]</code> с тем же секретом. Как — в docs/BRIDGE.md.</span></p>{{end}}
+{{with .Sender}}<p class="banner {{if .Err}}{{else}}ok{{end}}">{{template "i" "server"}}<span>Этот сервер шлёт снимки на {{.URL}}: {{if .Err}}ошибка — {{.Err}}{{else if .OK.IsZero}}ещё не отправлял{{else}}последний принят {{ago .OK}}{{end}}. Команды оттуда: {{with .Control}}{{range $i, $k := .}}{{if $i}}, {{end}}{{$k}}{{end}}{{else}}не принимает{{end}}.</span></p>{{end}}
+<div class="grid" style="--min:340px">
 {{range .Cards}}
 <a class="card srv" href="/servers/{{.Name}}">
-  <div class="srv-head">
-    <b class="srv-name">{{.Title}}</b>
-    {{if .Self}}<span class="chip c-ok">этот сервер</span>{{else if not .Snap}}<span class="chip c-w">ждёт первый снимок</span>{{else if .Stale}}<span class="chip c-ban">нет связи · {{ago .Seen}}</span>{{else}}<span class="chip c-ok">на связи · {{ago .Seen}}</span>{{end}}
+  <div class="ch" style="margin:0">
+    <span class="name"><i class="dot {{if .Self}}ok{{else if or .Stale (not .Snap)}}bad{{else}}ok{{end}}"></i>{{.Title}}</span>
+    {{if .Self}}<span class="chip c-h">этот сервер</span>{{else if not .Snap}}<span class="chip c-warn">ждёт первый снимок</span>{{else if .Stale}}<span class="chip c-ban">нет связи · {{ago .Seen}}</span>{{else}}<span class="chip c-ok">на связи · {{ago .Seen}}</span>{{end}}
   </div>
   {{with .Snap}}
-  <span class="mute">{{.Host}} · Aegis {{.Version}} · {{if eq .Mode "enforce"}}защита включена{{else if eq .Mode "paused"}}пауза после panic{{else}}только наблюдение{{end}}</span>
-  <div class="facts srv-facts">
-    <div><span class="k">SSH: неверный пароль, сутки</span><b>{{num .SSHFail24h}}</b><span class="mute">с {{num .SSHFailIPs24h}} адресов</span></div>
-    <div><span class="k">{{if .Enforcing}}В бане{{else}}Был бы бан{{end}}</span><b>{{num .ActiveBans}}</b><span class="mute">применено {{.AppliedBans}}</span></div>
-    {{with .Fail2ban}}<div><span class="k">fail2ban</span><b>{{if .Running}}{{range $i, $j := .Jails}}{{if $i}} · {{end}}{{$j.Banned}}{{end}}{{else}}—{{end}}</b><span class="mute">{{if .Running}}в бане: {{range $i, $j := .Jails}}{{if $i}}, {{end}}{{$j.Name}}{{end}}{{else}}{{.Err}}{{end}}</span></div>{{end}}
-    <div><span class="k">Нагрузка</span><b>{{load .Load1}}</b><span class="mute">память {{usedpct .MemTotal .MemAvail}}%, диск {{usedpct .DiskTotal .DiskFree}}%</span></div>
+  <span class="meta">{{.Host}} · Aegis {{.Version}} · {{if eq .Mode "enforce"}}защита включена{{else if eq .Mode "paused"}}пауза после panic{{else}}только наблюдение{{end}}</span>
+  <div class="stats">
+    <div class="stat"><b>{{num .SSHFail24h}}</b><span>SSH мимо, сутки</span></div>
+    <div class="stat"><b>{{num .ActiveBans}}</b><span>{{if .Enforcing}}в бане{{else}}был бы бан{{end}}</span></div>
+    {{with .Fail2ban}}{{if .Running}}<div class="stat"><b>{{range $i, $j := .Jails}}{{if $i}}+{{end}}{{$j.Banned}}{{end}}</b><span>у fail2ban</span></div>{{end}}{{end}}
   </div>
-  {{range .Sensors}}{{if .Bad}}<p class="banner warn">Датчик {{.Name}}: {{if .Last.IsZero}}событий не было{{else}}тишина с {{date .Last}}{{end}}</p>{{end}}{{end}}
+  {{with .SSHHourly}}{{$m := 0}}{{range .}}{{if gt . $m}}{{$m = .}}{{end}}{{end}}<div class="bars sm" role="img" aria-label="SSH по часам">{{range .}}<i style="--h:{{pct . $m}}%"{{if and $m (eq . $m)}} class="pk"{{end}}></i>{{end}}</div>{{end}}
+  <div class="meters">
+    <div{{if gt (loadpct .Load1) 85}} class="hi"{{end}}><span>нагрузка</span><i><b style="--w:{{loadpct .Load1}}%"></b></i><span>{{load .Load1}}</span></div>
+    <div{{if gt (usedpct .MemTotal .MemAvail) 85}} class="hi"{{end}}><span>память</span><i><b style="--w:{{usedpct .MemTotal .MemAvail}}%"></b></i><span>{{usedpct .MemTotal .MemAvail}}%</span></div>
+    <div{{if gt (usedpct .DiskTotal .DiskFree) 85}} class="hi"{{end}}><span>диск</span><i><b style="--w:{{usedpct .DiskTotal .DiskFree}}%"></b></i><span>{{usedpct .DiskTotal .DiskFree}}%</span></div>
+  </div>
+  {{range .Sensors}}{{if .Bad}}<p class="banner">{{template "i" "alert"}}<span>Датчик {{.Name}}: {{if .Last.IsZero}}событий не было{{else}}тишина с {{date .Last}}{{end}}</span></p>{{end}}{{end}}
   {{end}}
 </a>
 {{end}}
 </div>
-<p class="note">Управлять вторым сервером — на его странице: режим, баны, белый список. Какие команды он принимает, решает он сам (<code>[bridge] control</code>).</p>
+<p class="note">Какие команды принимает второй сервер, решает он сам (<code>[bridge] control</code>).</p>
 {{end}}
