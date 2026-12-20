@@ -22,7 +22,7 @@
 <section class="servers" aria-label="Серверы">
   <article class="card server">
     <div class="head">
-      <div><h2><i class="dot ok"></i>Этот сервер</h2><span class="mute small">{{.Host}} · Aegis {{.Version}}</span></div>
+      <div><h2><a href="/servers/{{.SelfName}}"><i class="dot ok"></i>Этот сервер{{if ne .SelfTitle .SelfName}} · {{.SelfTitle}}{{end}}</a></h2><span class="mute small">{{.Host}} · Aegis {{.Version}}</span></div>
       <span class="chip {{if .Paused}}c-w{{else if .Observe}}c-w{{else}}c-ban{{end}}">{{if .Paused}}Пауза{{else if .Observe}}Наблюдение{{else}}Защита включена{{end}}</span>
     </div>
     <div class="kpis">
@@ -45,6 +45,23 @@
       {{if .Learn}}<span>опыт: в тени</span>{{end}}
     </div>
   </article>
+  {{range .Peers}}{{$n := .Name}}
+  <article class="card server peer">
+    <div class="head">
+      <div><h2><a href="/servers/{{.Name}}"><i class="dot {{if or .Stale (not .Snap)}}bad{{else}}ok{{end}}"></i>{{.Title}}</a></h2><span class="mute small">{{with .Snap}}{{.Host}} · Aegis {{.Version}}{{else}}снимков ещё не было{{end}}{{if .Stale}}{{if .Snap}} · нет связи {{ago .Seen}}{{end}}{{end}}</span></div>
+      {{with .Snap}}<span class="chip {{if eq .Mode "enforce"}}c-ban{{else}}c-w{{end}}">{{if eq .Mode "paused"}}Пауза{{else if eq .Mode "enforce"}}Защита включена{{else}}Наблюдение{{end}}</span>{{end}}
+    </div>
+    {{with .Snap}}
+    <div class="kpis">
+      <a href="/servers/{{$n}}"><b>{{num .SSHFail24h}}</b><span>SSH мимо</span></a>
+      <a href="/servers/{{$n}}"><b>{{num .ActiveBans}}</b><span>в бане</span></a>
+      {{with .Fail2ban}}{{if .Running}}<a href="/servers/{{$n}}"><b>{{range $i, $j := .Jails}}{{if $i}}+{{end}}{{$j.Banned}}{{end}}</b><span>в бане у fail2ban</span></a>{{end}}{{end}}
+      <div><b>{{load .Load1}}</b><span>нагрузка</span></div>
+    </div>
+    {{end}}
+    <div class="tags"><a href="/servers/{{.Name}}">Открыть панель сервера →</a></div>
+  </article>
+  {{end}}
 </section>
 
 <section class="two">

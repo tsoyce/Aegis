@@ -136,6 +136,9 @@ type Config struct {
 		URL    string   `toml:"url"`
 		Secret string   `toml:"secret"`
 		Every  Duration `toml:"every"`
+		// v0.6.2 «Пульт»: какие команды основной панели принимать: mode, ban,
+		// unban, allow. Пусто — никаких, мост только показывает.
+		Control []string `toml:"control"`
 		// Основная панель: от кого принимать снимки.
 		Peers []BridgePeer `toml:"peers"`
 	} `toml:"bridge"`
@@ -251,6 +254,16 @@ func (c Config) validateBridge() error {
 		}
 	}
 	seen := map[string]bool{}
+	for _, k := range b.Control {
+		switch k {
+		case "mode", "ban", "unban", "allow":
+		default:
+			return fmt.Errorf("bridge.control: %q — бывают mode, ban, unban, allow", k)
+		}
+	}
+	if len(b.Control) > 0 && b.URL == "" {
+		return fmt.Errorf("bridge.control: команды принимает только второй сервер — нужен bridge.url")
+	}
 	for _, p := range b.Peers {
 		if !bridgeName.MatchString(p.Name) {
 			return fmt.Errorf("bridge.peers: имя %q — латиница в нижнем регистре, цифры, - и _, до 32 знаков", p.Name)

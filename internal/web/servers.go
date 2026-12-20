@@ -7,11 +7,13 @@ package web
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -137,7 +139,8 @@ func (s *Server) apiBridge(w http.ResponseWriter, r *http.Request) {
 	err = s.Bridge.Accept(name, r.Header.Get("X-Aegis-Time"), r.Header.Get("X-Aegis-Signature"), body, viewer(r).String())
 	switch {
 	case err == nil:
-		writeJSON(w, 202, map[string]any{"ok": true})
+		// v0.6.2 «Пульт»: в ответе — команды, которые ждут этот сервер.
+		writeJSON(w, 202, map[string]any{"ok": true, "commands": s.Bridge.Pending(name)})
 	case errors.Is(err, bridge.ErrUnknown):
 		log.Printf("мост: отклонён снимок %q с %s: подпись", name, viewer(r))
 		writeJSON(w, 401, map[string]string{"error": err.Error()})
@@ -149,22 +152,50 @@ func (s *Server) apiBridge(w http.ResponseWriter, r *http.Request) {
 }
 
 type serverCard struct {
-	Name  string
-	Self  bool
-	Snap  *bridge.Snapshot
-	Seen  time.Time
-	Stale bool
-	From  string
+	Name    string
+	Label   string // название из панели; пусто — имя
+	Self    bool
+	Snap    *bridge.Snapshot
+	Seen    time.Time
+	Stale   bool
+	From    string
+	Control map[string]bool
+}
+
+// Title — как сервер называется на экране.
+func (c serverCard) Title() string {
+	if c.Label != "" {
+		return c.Label
+	}
+	return c.Name
 }
 
 func (s *Server) cards() []serverCard {
 	self := s.Snapshot()
-	out := []serverCard{{Name: self.Name, Self: true, Snap: &self, Seen: time.Now()}}
+	out := []serverCard{{Name: self.Name, Label: s.Bridge.Labels()[self.Name], Self: true, Snap: &self, Seen: time.Now()}}
+	return append(out, s.peerCards()...)
+}
+
+// serverTitle — название сервера в панели или его имя.
+func (s *Server) serverTitle(name string) string {
+	if l := s.Bridge.Labels()[name]; l != "" {
+		return l
+	}
+	return name
+}
+
+// peerCards — вторые серверы, без снимка этого.
+func (s *Server) peerCards() []serverCard {
+	labels := s.Bridge.Labels()
+	var out []serverCard
 	for _, p := range s.Bridge.List() {
-		c := serverCard{Name: p.Name, Stale: p.Stale}
+		c := serverCard{Name: p.Name, Label: labels[p.Name], Stale: p.Stale, Control: map[string]bool{}}
 		if p.Seen != nil {
 			snap := p.Seen.Snap
 			c.Snap, c.Seen, c.From = &snap, p.Seen.Received, p.Seen.From
+			for _, k := range snap.Control {
+				c.Control[k] = true
+			}
 		}
 		out = append(out, c)
 	}
@@ -175,7 +206,7 @@ func (s *Server) serversPage(w http.ResponseWriter, r *http.Request) {
 	var sender map[string]any
 	if s.Sender != nil {
 		ok, e := s.Sender.State()
-		sender = map[string]any{"URL": s.Sender.URL, "OK": ok, "Err": e}
+		sender = map[string]any{"URL": s.Sender.URL, "OK": ok, "Err": e, "Control": s.Sender.ControlKinds()}
 	}
 	s.render(w, r, "servers", map[string]any{"Title": "Серверы", "Cards": s.cards(), "Sender": sender,
 		"Peers": len(s.E.Cfg.Bridge.Peers)})
@@ -185,9 +216,222 @@ func (s *Server) serverPage(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	for _, c := range s.cards() {
 		if c.Name == name {
-			s.render(w, r, "server", map[string]any{"Title": c.Name, "C": c})
+			data := map[string]any{"Title": c.Title(), "C": c, "Msg": r.URL.Query().Get("m"),
+				"Trusted": s.trusted(r).OK}
+			if !c.Self {
+				data["History"] = s.Bridge.History(name)
+			}
+			s.render(w, r, "server", data)
 			return
 		}
 	}
 	http.NotFound(w, r)
+}
+
+// serverLabel — POST /servers/{name}/label: название сервера в панели.
+func (s *Server) serverLabel(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if !s.knownServer(name) {
+		http.NotFound(w, r)
+		return
+	}
+	label := strings.TrimSpace(r.FormValue("label"))
+	msg := "Название сохранено"
+	if err := s.Bridge.SetLabel(name, label); err != nil {
+		msg = "Не сохранилось: " + err.Error()
+	} else {
+		s.E.Audit(s.session(r).Sub, "server_label", name, label)
+	}
+	http.Redirect(w, r, "/servers/"+name+"?m="+urlq(msg), http.StatusSeeOther)
+}
+
+func (s *Server) knownServer(name string) bool {
+	if name == s.E.Cfg.BridgeName() {
+		return true
+	}
+	for _, p := range s.E.Cfg.Bridge.Peers {
+		if p.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// serverCmd — POST /servers/{name}/cmd: команда второму серверу через мост.
+// Те же правила, что у своих кнопок: защиту включают только с доверенного
+// места и с подтверждением; белый список расширяют только с доверенного места.
+func (s *Server) serverCmd(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if name == s.E.Cfg.BridgeName() || !s.knownServer(name) {
+		http.NotFound(w, r)
+		return
+	}
+	back := func(msg string) { http.Redirect(w, r, "/servers/"+name+"?m="+urlq(msg), http.StatusSeeOther) }
+	kind := r.FormValue("do")
+	arg := strings.TrimSpace(r.FormValue("arg"))
+	ttl := strings.TrimSpace(r.FormValue("ttl"))
+	from := viewer(r)
+	trusted := s.trusted(r).OK
+	switch kind {
+	case "observe", "enforce":
+		if kind == "enforce" {
+			if !trusted {
+				back("Включить защиту на другом сервере можно только с доверенного места")
+				return
+			}
+			if r.FormValue("confirm") != "on" {
+				back("Поставь галочку подтверждения")
+				return
+			}
+		}
+		kind, arg, ttl = "mode", kind, ""
+	case "ban":
+		if _, err := netip.ParseAddr(arg); err != nil {
+			if p, perr := netip.ParsePrefix(arg); perr != nil || (p.Addr().Is4() && p.Bits() < 24) || (p.Addr().Is6() && p.Bits() < 48) {
+				back("Нужен адрес или сеть не шире /24 (IPv6 — /48)")
+				return
+			}
+		}
+		if ttl != "" {
+			if d, err := time.ParseDuration(ttl); err != nil || d <= 0 || d > 30*24*time.Hour {
+				back("Срок: например 1h, 24h, 168h — не больше 30 суток")
+				return
+			}
+		}
+	case "unban":
+		if _, err := netip.ParseAddr(arg); err != nil {
+			if _, err := netip.ParsePrefix(arg); err != nil {
+				back("Нужен адрес или сеть")
+				return
+			}
+		}
+		ttl = ""
+	case "allow":
+		if !trusted {
+			back("Расширять белый список другого сервера можно только с доверенного места")
+			return
+		}
+		if _, err := allowParse(arg); err != nil {
+			back(err.Error())
+			return
+		}
+		ttl = ""
+	default:
+		back("Неизвестная команда")
+		return
+	}
+	who := s.session(r).Sub
+	st, err := s.Bridge.Enqueue(name, kind, arg, ttl, from.String(), who)
+	if err != nil {
+		back(err.Error())
+		return
+	}
+	s.E.Audit(who, "server_cmd", name, fmt.Sprintf("%s %s %s — отправлено (адрес %s)", st.KindText(), arg, ttl, from))
+	back("Команда отправлена: сервер заберёт её в течение минуты")
+}
+
+// execCommand — второй сервер выполняет команду основной панели.
+func (s *Server) execCommand(c bridge.Command) (string, error) {
+	who := "мост: " + c.By
+	switch c.Kind {
+	case "mode":
+		switch c.Arg {
+		case "enforce":
+			// Не запереть владельца: адрес нажавшего должен быть в белом
+			// списке ЭТОГО сервера.
+			a, err := netip.ParseAddr(c.From)
+			if err != nil {
+				return "", fmt.Errorf("неизвестно, с какого адреса нажата кнопка")
+			}
+			if own, _ := s.E.Allow.Allowed(a); !own {
+				return "", fmt.Errorf("адрес %s не в белом списке этого сервера — сначала добавь его", a)
+			}
+			if err := s.E.SetMode("enforce"); err != nil {
+				return "", err
+			}
+			s.E.Audit(who, "mode", "enforce", "по мосту, адрес "+c.From)
+			s.E.Notify.Now(fmt.Sprintf("Aegis: защита включена из основной панели (%s, адрес %s)", c.By, c.From))
+			return "Защита включена", nil
+		case "observe":
+			if err := s.E.SetMode("observe"); err != nil {
+				return "", err
+			}
+			s.E.Audit(who, "mode", "observe", "по мосту, адрес "+c.From)
+			s.E.Notify.Now(fmt.Sprintf("Aegis: защита отключена из основной панели (%s, адрес %s)", c.By, c.From))
+			return "Защита отключена: только наблюдение", nil
+		}
+		return "", fmt.Errorf("режим %q — бывает observe или enforce", c.Arg)
+	case "ban":
+		var ttl time.Duration
+		if c.TTL != "" {
+			d, err := time.ParseDuration(c.TTL)
+			if err != nil || d <= 0 || d > 30*24*time.Hour {
+				return "", fmt.Errorf("срок %q", c.TTL)
+			}
+			ttl = d
+		}
+		note := "из основной панели: " + c.By
+		if p, err := netip.ParsePrefix(c.Arg); err == nil {
+			if (p.Addr().Is4() && p.Bits() < 24) || (p.Addr().Is6() && p.Bits() < 48) {
+				return "", fmt.Errorf("сеть шире /24 не банится")
+			}
+			applied, err := s.E.ManualBanNet(p, ttl, note)
+			if err != nil {
+				return "", err
+			}
+			s.E.Audit(who, "ban", p.Masked().String(), note)
+			return banText(applied), nil
+		}
+		ip, err := netip.ParseAddr(c.Arg)
+		if err != nil {
+			return "", fmt.Errorf("адрес %q", c.Arg)
+		}
+		applied, err := s.E.ManualBan(ip.Unmap(), ttl, note)
+		if err != nil {
+			return "", err
+		}
+		s.E.Audit(who, "ban", ip.Unmap().String(), note)
+		return banText(applied), nil
+	case "unban":
+		if err := s.E.Lift(c.Arg); err != nil {
+			return "", err
+		}
+		s.E.Audit(who, "unban", c.Arg, "из основной панели")
+		return "Бан снят", nil
+	case "allow":
+		if _, err := allowParse(c.Arg); err != nil {
+			return "", err
+		}
+		if err := s.E.AddAllow(c.Arg, "из основной панели: "+c.By); err != nil {
+			return "", err
+		}
+		s.E.Audit(who, "allow", c.Arg, "из основной панели")
+		s.E.Notify.Now(fmt.Sprintf("Aegis: %s добавлен в белый список из основной панели (%s)", c.Arg, c.By))
+		return "Добавлено в белый список", nil
+	}
+	return "", fmt.Errorf("неизвестная команда %q", c.Kind)
+}
+
+func banText(applied bool) string {
+	if applied {
+		return "Забанен"
+	}
+	return "Записан бан (защита отключена — только наблюдение)"
+}
+
+// allowParse — адрес или сеть для белого списка: не шире /16 (IPv6 — /32),
+// чтобы опечатка не открыла полмира.
+func allowParse(v string) (netip.Prefix, error) {
+	if a, err := netip.ParseAddr(v); err == nil {
+		a = a.Unmap()
+		return netip.PrefixFrom(a, a.BitLen()), nil
+	}
+	p, err := netip.ParsePrefix(v)
+	if err != nil {
+		return p, fmt.Errorf("нужен адрес или сеть")
+	}
+	if (p.Addr().Is4() && p.Bits() < 16) || (p.Addr().Is6() && p.Bits() < 32) {
+		return p, fmt.Errorf("в белый список — не шире /16 (IPv6 — /32)")
+	}
+	return p.Masked(), nil
 }

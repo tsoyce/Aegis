@@ -77,6 +77,12 @@ func New(e *engine.Engine) (*Server, error) {
 	s.Bridge = bridge.NewReceiver(filepath.Join(e.Cfg.DataDir, "peers"), peers)
 	if b := e.Cfg.Bridge; b.URL != "" {
 		s.Sender = &bridge.Sender{URL: b.URL, Name: b.Name, Secret: b.Secret, Every: b.Every.Duration, Build: s.Snapshot}
+		s.Sender.Control = map[string]bool{}
+		for _, k := range b.Control {
+			s.Sender.Control[k] = true
+		}
+		s.Sender.Exec = s.execCommand
+		s.Sender.DonePath = filepath.Join(e.Cfg.DataDir, "bridge_done.json")
 	}
 	key, err := panelKey(e.Cfg.DataDir)
 	if err != nil {
@@ -187,6 +193,8 @@ func (s *Server) Panel() http.Handler {
 	// v0.6.1 «Мост»
 	m.HandleFunc("GET /servers", s.auth(s.serversPage))
 	m.HandleFunc("GET /servers/{name}", s.auth(s.serverPage))
+	m.HandleFunc("POST /servers/{name}/cmd", s.auth(s.csrf(s.serverCmd)))
+	m.HandleFunc("POST /servers/{name}/label", s.auth(s.csrf(s.serverLabel)))
 	m.HandleFunc("POST /v1/bridge", s.apiBridge)
 	// API сайтов
 	m.HandleFunc("POST /v1/events", s.site(s.apiEvents))
@@ -565,7 +573,7 @@ func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 		topBots = topBots[:4]
 	}
 	s.render(w, r, "summary", map[string]any{
-		"Title": "Обзор", "Fails": fails, "FailIPs": failIPs, "Invalid": inv,
+		"Title": "Обзор", "Peers": s.peerCards(), "SelfName": s.E.Cfg.BridgeName(), "SelfTitle": s.serverTitle(s.E.Cfg.BridgeName()), "Fails": fails, "FailIPs": failIPs, "Invalid": inv,
 		"InBan": len(active), "LastHour": lastHour, "BanLabel": banLabel, "NewLogins": len(logins),
 		"Hourly": hourly, "MaxH": maxH, "Peak": peakHour(hourly, now),
 		"Web": web, "Humans": humanIPs, "HumanHits": hum, "AI": aiN, "AIBots": aiBots, "TopBots": topBots,

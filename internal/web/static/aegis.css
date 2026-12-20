@@ -266,3 +266,8 @@ section.two .card{border-radius:24px;padding:20px 24px}
 .chart .bars i{background:var(--acc);opacity:1}
 .subs a{flex:1 1 140px}
 .card>.inc:first-child{border-top:0}
+/* v0.6.2 «Пульт» */
+.server h2 a{color:inherit;text-decoration:none}
+.ctl{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:12px 0}
+.ctl input[type=text]{min-height:36px;padding:4px 10px;border-radius:10px;border:1px solid var(--line);background:transparent;color:inherit;min-width:12em}
+.ctl label{display:flex;gap:6px;align-items:center;font-size:14px}

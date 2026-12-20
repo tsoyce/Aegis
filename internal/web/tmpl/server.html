@@ -1,8 +1,49 @@
 {{define "content"}}
+{{$c := .C}}{{$csrf := .CSRF}}
 <p><a href="/servers" class="mute">← Серверы</a></p>
-<h1>{{.C.Name}}</h1>
-{{if .C.Self}}<p class="banner ok">Это сервер, на котором открыта панель.</p>{{else if not .C.Snap}}<p class="banner warn">Снимков с этого сервера ещё не было. Проверь <code>[bridge]</code> на нём и <code>journalctl -u aegis</code>.</p>{{else if .C.Stale}}<p class="banner warn">Нет связи: последний снимок пришёл {{date .C.Seen}}.</p>{{else}}<p class="banner ok">На связи: снимок {{ago .C.Seen}}{{with .C.From}} с {{.}}{{end}}.</p>{{end}}
-{{with .C.Snap}}
+<h1>{{$c.Title}}{{if $c.Label}} <span class="mute small">{{$c.Name}}</span>{{end}}</h1>
+{{with .Msg}}<p class="banner ok">{{.}}</p>{{end}}
+{{if $c.Self}}<p class="banner ok">Это сервер, на котором открыта панель. Управление — в разделах <a href="/mode">Режим</a>, <a href="/bans">Баны</a>, <a href="/access">Доступ</a>.</p>{{else if not $c.Snap}}<p class="banner warn">Снимков с этого сервера ещё не было. Проверь <code>[bridge]</code> на нём и <code>journalctl -u aegis</code>.</p>{{else if $c.Stale}}<p class="banner warn">Нет связи: последний снимок пришёл {{date $c.Seen}}. Команды дойдут, когда сервер вернётся (если не пройдёт 15 минут).</p>{{else}}<p class="banner ok">На связи: снимок {{ago $c.Seen}}{{with $c.From}} с {{.}}{{end}}.</p>{{end}}
+
+<form method="post" action="/servers/{{$c.Name}}/label" class="ctl">
+  <input type="hidden" name="csrf" value="{{$csrf}}">
+  <label for="label">Название</label>
+  <input type="text" id="label" name="label" value="{{$c.Label}}" maxlength="40" placeholder="{{$c.Name}}">
+  <button class="btn sm">Сохранить</button>
+  <span class="mute small">видно только в этой панели; имя в конфиге — {{$c.Name}}</span>
+</form>
+
+{{if and (not $c.Self) $c.Snap}}
+<h2>Управление</h2>
+<div class="card">
+{{if not $c.Control}}<p class="mute">Этот сервер не принимает команды. На нём в <code>/etc/aegis/aegis.toml</code>, раздел <code>[bridge]</code>: <code>control = ["mode", "ban", "unban", "allow"]</code>, затем <code>systemctl restart aegis</code>.</p>{{end}}
+{{if $c.Control.mode}}
+<form method="post" action="/servers/{{$c.Name}}/cmd" class="ctl">
+  <input type="hidden" name="csrf" value="{{$csrf}}">
+  <b>Защита:</b> {{if eq $c.Snap.Mode "enforce"}}включена{{else if eq $c.Snap.Mode "paused"}}пауза после panic{{else}}отключена, только наблюдение{{end}}
+  {{if eq $c.Snap.Mode "enforce"}}<button class="btn sm" name="do" value="observe">Отключить защиту</button>
+  {{else}}<label><input type="checkbox" name="confirm"> Понимаю: сервер начнёт банить</label><button class="btn sm" name="do" value="enforce"{{if not $.Trusted}} disabled title="Только с доверенного места"{{end}}>Включить защиту</button>{{end}}
+</form>
+{{end}}
+{{if $c.Control.ban}}
+<form method="post" action="/servers/{{$c.Name}}/cmd" class="ctl">
+  <input type="hidden" name="csrf" value="{{$csrf}}"><input type="hidden" name="do" value="ban">
+  <b>Бан:</b> <input type="text" name="arg" placeholder="адрес или сеть /24" required> <input type="text" name="ttl" placeholder="срок: 24h (пусто — по лестнице)">
+  <button class="btn sm">Забанить</button>
+</form>
+{{end}}
+{{if $c.Control.allow}}
+<form method="post" action="/servers/{{$c.Name}}/cmd" class="ctl">
+  <input type="hidden" name="csrf" value="{{$csrf}}"><input type="hidden" name="do" value="allow">
+  <b>Белый список:</b> <input type="text" name="arg" placeholder="адрес или сеть" required>
+  <button class="btn sm"{{if not $.Trusted}} disabled title="Только с доверенного места"{{end}}>Добавить</button>
+</form>
+{{end}}
+<p class="mute small">Команда уходит, когда сервер пришлёт следующий снимок (раз в минуту), итог — в журнале ниже. Свою панель этого сервера можно открыть через SSH-туннель: <code>ssh -L 8791:127.0.0.1:8790 root@{{if $c.From}}{{$c.From}}{{else}}сервер{{end}}</code>, затем http://127.0.0.1:8791.</p>
+</div>
+{{end}}
+
+{{with $c.Snap}}
 <div class="bento">
   <div class="tile hot"><span class="k">SSH: неверный пароль, сутки</span><span class="v">{{num .SSHFail24h}}</span><span class="d">с {{num .SSHFailIPs24h}} адресов, ещё {{num .SSHInvalid24h}} чужих имён</span></div>
   <div class="tile"><span class="k">{{if .Enforcing}}В бане{{else}}Был бы бан{{end}}</span><span class="v">{{num .ActiveBans}}</span><span class="d">применено {{.AppliedBans}}</span></div>
@@ -29,13 +70,21 @@
 {{end}}
 <h2>Последние баны</h2>
 <div class="card list">
-{{range .Bans}}<div class="li"><span class="ip">{{.IP}}</span><span>{{date .At}}</span><span class="chip {{if .Applied}}c-ban{{else}}c-w{{end}}">{{if .Applied}}бан{{else}}был бы{{end}} · {{.Score}}</span><span class="mute grow">{{.Reason}}</span></div>
+{{range .Bans}}<div class="li"><span class="ip">{{.IP}}</span><span>{{date .At}}</span><span class="chip {{if .Applied}}c-ban{{else}}c-w{{end}}">{{if .Applied}}бан{{else}}был бы{{end}} · {{.Score}}</span><span class="mute grow">{{.Reason}}</span>{{if and (not $c.Self) $c.Control.unban}}<form method="post" action="/servers/{{$c.Name}}/cmd"><input type="hidden" name="csrf" value="{{$csrf}}"><input type="hidden" name="do" value="unban"><input type="hidden" name="arg" value="{{.IP}}"><button class="btn sm">Снять</button></form>{{end}}</div>
 {{else}}<p class="mute">Банов ещё не было.</p>{{end}}
 </div>
 <h2>Входы по SSH</h2>
 <div class="card list">
 {{range .Logins}}<div class="li"><span>{{date .At}}</span><span class="ip">{{.IP}}</span><span class="grow">{{.User}}</span>{{if .Own}}<span class="chip c-ok">свой адрес</span>{{else}}<span class="chip c-w">не из белого списка</span>{{end}}</div>
 {{else}}<p class="mute">Входов не записано.</p>{{end}}
+</div>
+{{end}}
+
+{{if not $c.Self}}
+<h2>Журнал команд</h2>
+<div class="card list">
+{{range .History}}<div class="li"><span>{{date .Issued}}</span><b>{{.KindText}}</b><span class="ip">{{.Arg}}{{with .TTL}} · {{.}}{{end}}</span><span class="chip {{if eq .Status "ok"}}c-ok{{else if eq .Status "wait"}}c-w{{else}}c-ban{{end}}">{{.StatusText}}</span><span class="mute grow">{{.By}} с {{.From}}{{with .Msg}} — {{.}}{{end}}</span></div>
+{{else}}<p class="mute">Команд ещё не было.</p>{{end}}
 </div>
 {{end}}
 {{end}}
