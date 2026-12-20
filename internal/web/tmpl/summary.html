@@ -5,8 +5,8 @@
   <div class="card shield {{if .Paused}}paused{{else if .Enforcing}}on{{else}}off{{end}}">
     <div class="state">
       <span class="badge">{{if .Enforcing}}{{template "i" "shield"}}{{else}}{{template "i" "shield-off"}}{{end}}</span>
-      <div><span class="v">{{if .Paused}}Пауза после panic{{else if .Enforcing}}Защита включена{{else}}Защита отключена{{end}}</span>
-      <p class="mute small">{{if .Paused}}Правила сняты, баны только записываются.{{else if .Enforcing}}Нарушители уходят в фаервол по лестнице сроков.{{else}}Aegis видит всех и пишет, кого забанил бы, но не банит.{{end}}</p></div>
+      <div><span class="v">{{if .Paused}}Аварийная пауза{{else if .Enforcing}}Защита включена{{else}}Защита отключена{{end}}</span>
+      <p class="mute small">{{if .Paused}}Правила сняты, баны только записываются.{{else if .Enforcing}}Нарушители попадают в фаервол, повторные баны длятся дольше.{{else}}Aegis видит всех и записывает, кого забанил бы, но не банит.{{end}}</p></div>
     </div>
     <div class="stats">
       <a class="stat" href="/bans"><b>{{num .InBan}}</b><span>{{.BanLabel}}</span></a>
@@ -16,8 +16,8 @@
       <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="back" value="/">
       {{if .Paused}}<button class="btn pri" name="do" value="resume">Снять паузу</button>
       {{else if .Enforcing}}<button class="btn" name="do" value="observe">Отключить защиту</button>
-      {{else if .Own}}<label class="check"><input type="checkbox" name="confirm" id="confirm"> Понимаю, Aegis начнёт банить</label><button class="btn safe" name="do" value="enforce">{{template "i" "shield"}}Включить</button>
-      {{else}}<span class="mute small">Включить можно только с адреса из белого списка: иначе первым забанят тебя.</span>{{end}}
+      {{else if .Own}}<label class="check"><input type="checkbox" name="confirm" id="confirm"> Понимаю, что Aegis начнёт банить</label><button class="btn safe" name="do" value="enforce">{{template "i" "shield"}}Включить</button>
+      {{else}}<span class="mute small">Включить можно только с адреса из белого списка, иначе Aegis может забанить вас самих.</span>{{end}}
     </form>
   </div>
   <div class="card stack" style="gap:6px">
@@ -43,7 +43,7 @@
       <div class="ch" style="margin:0"><span class="name"><i class="dot ok"></i>{{.SelfTitle}}</span><span class="chip {{if .Paused}}c-ban{{else if .Observe}}c-warn{{else}}c-ok{{end}}">{{if .Paused}}пауза{{else if .Observe}}наблюдение{{else}}защищён{{end}}</span></div>
       <span class="meta">этот сервер · {{.Host}} · Aegis {{.Version}}</span>
       <div class="stats">
-        <div class="stat"><b>{{num .Fails}}</b><span>SSH мимо</span></div>
+        <div class="stat"><b>{{num .Fails}}</b><span>ошибок SSH</span></div>
         <div class="stat"><b>{{num .InBan}}</b><span>в бане</span></div>
         <div class="stat"><b>{{num .Web}}</b><span>к сайтам</span></div>
       </div>
@@ -56,10 +56,10 @@
     {{range .Peers}}{{$n := .Name}}
     <a class="card srv" href="/servers/{{.Name}}">
       <div class="ch" style="margin:0"><span class="name"><i class="dot {{if or .Stale (not .Snap)}}bad{{else}}ok{{end}}"></i>{{.Title}}</span>{{with .Snap}}<span class="chip {{if eq .Mode "paused"}}c-ban{{else if eq .Mode "enforce"}}c-ok{{else}}c-warn{{end}}">{{if eq .Mode "paused"}}пауза{{else if eq .Mode "enforce"}}защищён{{else}}наблюдение{{end}}</span>{{end}}</div>
-      <span class="meta">{{with .Snap}}{{.Host}} · Aegis {{.Version}}{{else}}снимков ещё не было{{end}}{{if .Stale}}{{if .Snap}} · нет связи {{ago .Seen}}{{end}}{{else if .Snap}} · снимок {{ago .Seen}}{{end}}</span>
+      <span class="meta">{{with .Snap}}{{.Host}} · Aegis {{.Version}}{{else}}данных ещё не было{{end}}{{if .Stale}}{{if .Snap}} · нет связи {{ago .Seen}}{{end}}{{else if .Snap}} · данные {{ago .Seen}}{{end}}</span>
       {{with .Snap}}
       <div class="stats">
-        <div class="stat"><b>{{num .SSHFail24h}}</b><span>SSH мимо</span></div>
+        <div class="stat"><b>{{num .SSHFail24h}}</b><span>ошибок SSH</span></div>
         <div class="stat"><b>{{num .ActiveBans}}</b><span>в бане</span></div>
         {{with .Fail2ban}}{{if .Running}}<div class="stat"><b>{{range $i, $j := .Jails}}{{if $i}}+{{end}}{{$j.Banned}}{{end}}</b><span>у fail2ban</span></div>{{end}}{{end}}
       </div>
@@ -91,7 +91,7 @@
 
 <section class="grid" style="--min:300px">
   <div class="card">
-    <div class="ch"><h2>{{template "i" "term"}}Кто перебирает SSH</h2><a class="more" href="/ssh">SSH</a></div>
+    <div class="ch"><h2>{{template "i" "term"}}Кто подбирает пароль SSH</h2><a class="more" href="/ssh">SSH</a></div>
     <div class="list top5">{{range .TopSSH}}<a class="li" href="/ip/{{.K}}"><span class="ip">{{.K}}</span><b>{{num .N}}</b><span class="bar"><i style="--w:{{.W}}%"></i></span></a>{{else}}<p class="empty">За сутки никто.</p>{{end}}</div>
   </div>
   <div class="card">

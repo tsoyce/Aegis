@@ -148,7 +148,7 @@ func TestServerCommands(t *testing.T) {
 		t.Fatal("команда без CSRF")
 	}
 	// Защиту без галочки и сеть шире /24 не отправляем.
-	if l := loc(post("/servers/vpn/cmd", "do=enforce", "")); !strings.Contains(l, "галочку") {
+	if l := loc(post("/servers/vpn/cmd", "do=enforce", "")); !strings.Contains(l, "подтверждение") {
 		t.Fatalf("enforce без галочки: %s", l)
 	}
 	if l := loc(post("/servers/vpn/cmd", "do=ban&arg=10.0.0.0/8", "")); !strings.Contains(l, "шире") {

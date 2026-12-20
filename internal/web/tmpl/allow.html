@@ -2,8 +2,8 @@
 <header class="ph"><div><h1>Белый список</h1><p class="sub">Эти адреса и сети Aegis не банит никогда. Они же считаются доверенными местами для панели.</p></div></header>
 {{with .Msg}}<p class="banner ok">{{template "i" "check"}}<span>{{.}}</span></p>{{end}}
 <div class="card">
-  <div class="ch"><h2>Ты сейчас</h2><span class="chip {{if .Own}}c-ok{{else}}c-warn{{end}}">{{if .Own}}в списке{{else}}не в списке{{end}}</span></div>
-  <p><span class="ip">{{.Viewer}}</span> <span class="mute">{{if .Own}}— {{.Why}}{{else}}— добавь его, прежде чем включать защиту{{end}}</span></p>
+  <div class="ch"><h2>Ваш адрес</h2><span class="chip {{if .Own}}c-ok{{else}}c-warn{{end}}">{{if .Own}}в списке{{else}}не в списке{{end}}</span></div>
+  <p><span class="ip">{{.Viewer}}</span> <span class="mute">{{if .Own}}— {{.Why}}{{else}}— добавьте его, прежде чем включать защиту{{end}}</span></p>
 </div>
 <div class="card">
   <h2>Добавить</h2>

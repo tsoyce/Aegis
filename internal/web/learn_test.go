@@ -125,7 +125,7 @@ func TestLearnScreen(t *testing.T) {
 		return w.Body.String()
 	}
 	body := get()
-	for _, want := range []string{"Предложения правил", "/.hg/", "К-1", "Осада", "Общий опыт"} {
+	for _, want := range []string{"Предложения правил", "/.hg/", "К-1", "Волна атак", "Общий опыт"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("на экране нет %q", want)
 		}

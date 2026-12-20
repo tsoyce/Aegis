@@ -286,7 +286,7 @@ func (s *Server) serverCmd(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if r.FormValue("confirm") != "on" {
-				back("Поставь галочку подтверждения")
+				back("Отметьте подтверждение")
 				return
 			}
 		}
@@ -350,7 +350,7 @@ func (s *Server) execCommand(c bridge.Command) (string, error) {
 				return "", fmt.Errorf("неизвестно, с какого адреса нажата кнопка")
 			}
 			if own, _ := s.E.Allow.Allowed(a); !own {
-				return "", fmt.Errorf("адрес %s не в белом списке этого сервера — сначала добавь его", a)
+				return "", fmt.Errorf("адрес %s не в белом списке этого сервера, сначала добавьте его", a)
 			}
 			if err := s.E.SetMode("enforce"); err != nil {
 				return "", err

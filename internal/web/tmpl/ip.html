@@ -27,11 +27,11 @@
 {{end}}
 {{with .Snap.Learn}}{{if ne .Mode "off"}}
 <div class="card learn">
-  <div class="ch"><h2>Опыт</h2><span class="chip c-w">тень</span></div>
+  <div class="ch"><h2>Опыт</h2><span class="chip c-w">наблюдает</span></div>
   {{if .Safe}}<p class="mute">Свой адрес ({{.Safe}}): опыт ему баллов не добавляет.</p>
   {{else if .Reasons}}<p>Добавил бы к счёту <b>+{{printf "%.0f" .Extra}}</b>. Пока это только наблюдение: в счёт и баны не идёт.</p>
   <ul class="why">{{range .Reasons}}<li>{{.Text}}<b>+{{printf "%.0f" .Points}}</b></li>{{end}}</ul>
-  {{else}}<p class="mute">Не похож на прошлых нападавших.{{if eq .Model 0}} Модели ещё нет: первая появится после ночного пересчёта.{{end}}</p>{{end}}
+  {{else}}<p class="mute">Не похож на прошлых атакующих.{{if eq .Model 0}} Модели ещё нет: первая появится после ночного пересчёта.{{end}}</p>{{end}}
   {{if .Model}}<p class="note" style="margin-top:8px">Модель {{.Model}}</p>{{end}}
 </div>
 {{end}}{{end}}

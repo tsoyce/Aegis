@@ -71,7 +71,7 @@ func (s *Server) SetOpen(d time.Duration, who string) (time.Time, error) {
 	l := lockFile{By: who}
 	if d > 0 {
 		if !s.SSO.Enabled() || s.SSO.Creds() == nil {
-			return time.Time{}, fmt.Errorf("открыть замок можно только с подключённым входом через SSO: пароль панели снаружи не работает")
+			return time.Time{}, fmt.Errorf("открыть вход для всех можно только после подключения SSO: с чужих адресов пароль панели не принимается")
 		}
 		l.OpenUntil = time.Now().Add(d).Truncate(time.Second)
 	}
@@ -80,10 +80,10 @@ func (s *Server) SetOpen(d time.Duration, who string) (time.Time, error) {
 		return time.Time{}, err
 	}
 	if d > 0 {
-		s.E.Audit(who, "panel_open", "", "замок открыт до "+l.OpenUntil.Local().Format("15:04"))
-		s.E.Notify.Now(fmt.Sprintf("Aegis: замок панели открыт до %s (%s). Войти можно только через SSO.", l.OpenUntil.Local().Format("15:04"), who))
+		s.E.Audit(who, "panel_open", "", "вход открыт для всех до "+l.OpenUntil.Local().Format("15:04"))
+		s.E.Notify.Now(fmt.Sprintf("Aegis: вход в панель открыт для всех до %s (%s). Войти можно только через SSO.", l.OpenUntil.Local().Format("15:04"), who))
 	} else {
-		s.E.Audit(who, "panel_lock", "", "замок закрыт")
+		s.E.Audit(who, "panel_lock", "", "вход закрыт")
 	}
 	return l.OpenUntil, nil
 }
@@ -185,12 +185,12 @@ func (s *Server) gate(h http.Handler) http.Handler {
 
 func (s *Server) lockedPage(w http.ResponseWriter, r *http.Request, t trustInfo) {
 	var buf strings.Builder
-	err := s.t["locked"].Execute(&buf, map[string]any{"Title": "Закрыто", "Page": "locked", "IP": t.IP.String(), "Version": Version})
+	err := s.t["locked"].Execute(&buf, map[string]any{"Title": "Вход закрыт", "Page": "locked", "IP": t.IP.String(), "Version": Version})
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusForbidden)
 	if err != nil {
-		w.Write([]byte("Панель закрыта замком"))
+		w.Write([]byte("Вход в панель закрыт"))
 		return
 	}
 	w.Write([]byte(buf.String()))
@@ -237,11 +237,11 @@ func (s *Server) accessSet(w http.ResponseWriter, r *http.Request) {
 		}
 		var until time.Time
 		if until, err = s.SetOpen(d, who); err == nil {
-			msg = "Замок открыт до " + until.Local().Format("15:04") + ", потом закроется сам"
+			msg = "Вход открыт для всех до " + until.Local().Format("15:04") + ", потом закроется сам"
 		}
 	case "lock":
 		if _, err = s.SetOpen(0, who); err == nil {
-			msg = "Замок закрыт"
+			msg = "Вход закрыт"
 		}
 	case "net":
 		var p netip.Prefix
@@ -256,7 +256,7 @@ func (s *Server) accessSet(w http.ResponseWriter, r *http.Request) {
 			if (p.Addr().Is4() && p.Bits() < 24) || (p.Addr().Is6() && p.Bits() < 48) {
 				err = fmt.Errorf("сеть %s слишком широкая: не шире /24 (/48)", p)
 			} else if !p.Contains(t.IP) {
-				err = fmt.Errorf("запомнить можно только сеть, из которой ты сейчас зашёл (%s)", t.IP)
+				err = fmt.Errorf("запомнить можно только сеть, из которой вы сейчас зашли (%s)", t.IP)
 			} else if err = s.S.AddTrust(store.Trust{Kind: "net", Value: p.String(), Note: note, Who: who, At: time.Now()}); err == nil {
 				msg = "Сеть " + p.String() + " теперь доверенная"
 				s.trustNotice(who, "сеть "+p.String(), t)
@@ -290,7 +290,7 @@ func (s *Server) accessSet(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) trustNotice(who, what string, t trustInfo) {
 	s.E.Audit(who, "trust_add", what, "с адреса "+t.IP.String())
-	s.E.Notify.Now(fmt.Sprintf("Aegis: панели доверено новое: %s (кто: %s, адрес %s %s).", what, who, t.IP, s.E.Geo.Lookup(t.IP)))
+	s.E.Notify.Now(fmt.Sprintf("Aegis: новое доверенное место панели: %s (кто: %s, адрес %s %s).", what, who, t.IP, s.E.Geo.Lookup(t.IP)))
 }
 
 // loginNotice — вход с недоверенного места (замок открыт): журнал и Telegram.
@@ -299,7 +299,7 @@ func (s *Server) loginNotice(r *http.Request, sub string) {
 	if t.OK {
 		return
 	}
-	s.E.Audit(sub, "login_outside", t.IP.String(), "вход при открытом замке")
+	s.E.Audit(sub, "login_outside", t.IP.String(), "вход, когда вход был открыт для всех")
 	s.E.Notify.Now(fmt.Sprintf("Aegis: вход в панель с недоверенного адреса %s %s (кто: %s).", t.IP, s.E.Geo.Lookup(t.IP), sub))
 }
 
