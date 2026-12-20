@@ -255,16 +255,16 @@ func TestLiveModes(t *testing.T) {
 }
 
 func TestVerdictGuard(t *testing.T) {
-	if v := Verdict(Metrics{Raised: 10, Confirmed: 3, Precision: 0.3}); v != "" {
-		t.Fatalf("мало поднятых — рано судить: %q", v)
+	if v := Verdict(Metrics{Raised: 10, Confirmed: 3, Precision: 0.3}, 50); !strings.Contains(v, "мало данных") {
+		t.Fatalf("мало поднятых — заморозка «мало данных»: %q", v)
 	}
-	if v := Verdict(Metrics{Raised: 100, Confirmed: 94, Precision: 0.94}); v == "" {
+	if v := Verdict(Metrics{Raised: 100, Confirmed: 94, Precision: 0.94}, 50); v == "" {
 		t.Fatal("94% — заморозка")
 	}
-	if v := Verdict(Metrics{Raised: 100, Confirmed: 96, Precision: 0.96}); v != "" {
+	if v := Verdict(Metrics{Raised: 100, Confirmed: 96, Precision: 0.96}, 50); v != "" {
 		t.Fatalf("96%% — можно: %q", v)
 	}
-	if v := Verdict(Metrics{Raised: 3, Confirmed: 3, Precision: 1, FalseSafe: 1}); v == "" {
+	if v := Verdict(Metrics{Raised: 3, Confirmed: 3, Precision: 1, FalseSafe: 1}, 0); v == "" {
 		t.Fatal("свой среди поднятых — заморозка всегда")
 	}
 	// Сон ставит заморозку по метрикам: свой адрес, поднятый опытом.
@@ -359,5 +359,18 @@ func TestSharedASN(t *testing.T) {
 		if asn == 64500 && p == 0 {
 			t.Fatal("обычный ASN не учится")
 		}
+	}
+}
+
+// v0.8.2: страж на почти пустой модели держит заморозку, и панель не пускает совет.
+func TestGuardFewData(t *testing.T) {
+	if v := Verdict(Metrics{Raised: 1, Confirmed: 1, Precision: 1}, 50); v == "" {
+		t.Fatal("1 из 1 — не повод открывать совет")
+	}
+	if v := Verdict(Metrics{Raised: 60, Confirmed: 60, Precision: 1}, 50); v != "" {
+		t.Fatalf("60 из 60: %q", v)
+	}
+	if DefaultConfig().GuardMin != 50 {
+		t.Fatal("по умолчанию guard_min = 50")
 	}
 }

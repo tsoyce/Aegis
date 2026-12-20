@@ -68,6 +68,11 @@ func (l *Learner) Load(now time.Time) error {
 		}
 	}
 	l.model.Version, l.lastSleep = ver, at
+	if ver > 0 {
+		// v0.8.2: страж судит и при запуске — снимок мог быть сделан прежней
+		// версией с прежними правилами (VPN 20.12: пусто при 1 поднятом).
+		l.model.Frozen = l.guard(now)
+	}
 	l.pend = pend
 	for _, lb := range hist {
 		ip, err := netip.ParseAddr(lb.IP)
@@ -460,15 +465,20 @@ func (l *Learner) guard(now time.Time) string {
 	default:
 		return ""
 	}
-	return Verdict(Compute(sh, ls, from, now))
+	return Verdict(Compute(sh, ls, from, now), l.Cfg.GuardMin)
 }
 
 // Verdict — почему совет и бой заморожены ("" — можно).
-func Verdict(m Metrics) string {
+// Verdict; minRaised — меньше поднятых за 14 дней — о точности судить рано.
+func Verdict(m Metrics, minRaised int) string {
 	switch {
 	case m.FalseSafe > 0:
 		return fmt.Sprintf("поднят свой адрес (%d за 14 дней)", m.FalseSafe)
-	case m.Raised >= 50 && m.Precision < 0.95:
+	case m.Raised < minRaised:
+		// v0.8.2: почти пустая модель (новый сервер) не судима — замер на
+		// VPN 20.12: 1 поднятый из 1, «100%», и совет открывался.
+		return fmt.Sprintf("мало данных: опыт поднял %d адресов за 14 дней, для решения нужно %d", m.Raised, minRaised)
+	case m.Raised > 0 && m.Precision < 0.95:
 		return fmt.Sprintf("подтверждённость %.0f%% ниже 95%%", m.Precision*100)
 	}
 	return ""

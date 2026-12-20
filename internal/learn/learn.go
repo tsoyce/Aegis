@@ -89,6 +89,9 @@ type Config struct {
 	// рядом живут и боты, и обычные гости: ASN целиком баллов не получает,
 	// работают /24 и пути. Замер 20.12: AS13335 набрал +5 за 38 плохих из 40.
 	SharedASNs []uint `toml:"shared_asns"`
+	// GuardMin — v0.8.2: меньше поднятых за 14 дней — страж держит заморозку
+	// (о точности почти пустой модели судить рано).
+	GuardMin int `toml:"guard_min"`
 }
 
 // DefaultSharedASNs — Cloudflare, Google, Amazon, Microsoft, Akamai, Fastly,
@@ -99,7 +102,7 @@ func DefaultConfig() Config {
 	return Config{Cap: 35, SleepAt: "04:00", NMin: 5, MaxStep: 5, MaxIPs: 50_000,
 		Detectors: map[string]string{DetPaths: ModeShadow, DetNets: ModeShadow, DetClient: ModeShadow, DetRecidive: ModeShadow,
 			DetCampaign: ModeShadow, DetSiege: ModeShadow},
-		SharedASNs: DefaultSharedASNs}
+		SharedASNs: DefaultSharedASNs, GuardMin: 50}
 }
 
 // Validate; limit — порог «ограничить»: опыт должен быть ниже него на 5.
@@ -110,8 +113,8 @@ func (c Config) Validate(limit float64) error {
 	if _, _, err := hm(c.SleepAt); err != nil {
 		return fmt.Errorf("learn.sleep_at: %q — нужно ЧЧ:ММ", c.SleepAt)
 	}
-	if c.NMin < 1 || c.MaxStep <= 0 || c.MaxIPs < 100 {
-		return fmt.Errorf("learn: n_min ≥ 1, max_step > 0, max_ips ≥ 100")
+	if c.NMin < 1 || c.MaxStep <= 0 || c.MaxIPs < 100 || c.GuardMin < 0 {
+		return fmt.Errorf("learn: n_min ≥ 1, max_step > 0, max_ips ≥ 100, guard_min ≥ 0")
 	}
 	return c.validModes()
 }

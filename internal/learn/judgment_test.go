@@ -226,3 +226,31 @@ func pinned(t *testing.T, l *Learner) {
 		}
 	}
 }
+
+// v0.8.2: снимок прежней версии без заморозки — при запуске страж судит заново.
+func TestGuardOnLoad(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	c := DefaultConfig()
+	c.Enabled, c.MaxStep = true, 100
+	l := New(c)
+	l.Store = st
+	teach(l, t0)
+	l.Sleep(t0.Add(23 * time.Hour))
+	l.model.Frozen = "" // как у снимка 0.7: мало данных тогда не замораживало
+	l.SetHold("", t0.Add(23*time.Hour))
+	l2 := New(c)
+	l2.Store = st
+	if err := l2.Load(t0.Add(24 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if l2.Frozen() == "" {
+		t.Fatal("после запуска почти пустая модель не заморожена")
+	}
+	if _, err := l2.SetMode(DetPaths, ModeAdvise); !errors.Is(err, ErrFrozen) {
+		t.Fatalf("совет на почти пустой модели: %v", err)
+	}
+}
