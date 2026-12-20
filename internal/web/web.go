@@ -227,7 +227,7 @@ func (s *Server) Panel() http.Handler {
 	m.HandleFunc("POST /v1/events", s.site(s.apiEvents))
 	m.HandleFunc("POST /v1/check", s.site(s.apiCheck))
 	m.HandleFunc("GET /v1/ip/{ip}", s.site(s.apiIP))
-	// v0.7.2 «Шлюз»: вход в панели вторых серверов.
+	// v0.8.1 «Шлюз»: вход в панели вторых серверов.
 	m.HandleFunc("GET /node/{num}/enter", s.auth(s.nodeEnter))
 	return secure(s.gate(s.withNodes(m)))
 }
@@ -312,7 +312,7 @@ type session struct {
 }
 
 func (s *Server) session(r *http.Request) session {
-	// v0.7.2 «Шлюз»: на втором сервере — человек, вошедший в основную панель.
+	// v0.8.1 «Шлюз»: на втором сервере — человек, вошедший в основную панель.
 	if u := s.proxied(r); u != "" {
 		return session{Sub: u, Issued: time.Now(), Raw: "proxy|" + u}
 	}

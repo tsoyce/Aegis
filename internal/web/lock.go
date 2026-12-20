@@ -112,7 +112,7 @@ func (s *Server) trusted(r *http.Request) trustInfo {
 		t.OK, t.Why = true, "сам сервер"
 		return t
 	}
-	// v0.7.2 «Шлюз»: замок основной панели уже пропустил.
+	// v0.8.1 «Шлюз»: замок основной панели уже пропустил.
 	if s.proxied(r) != "" {
 		t.OK, t.Why = true, "через основную панель"
 		return t

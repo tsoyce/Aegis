@@ -166,7 +166,7 @@ type serverCard struct {
 	Stale   bool
 	From    string
 	Control map[string]bool
-	NodeURL string // v0.7.2: адрес панели этого сервера через основную
+	NodeURL string // v0.8.1: адрес панели этого сервера через основную
 }
 
 // Title — как сервер называется на экране.
