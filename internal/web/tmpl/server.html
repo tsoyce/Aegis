@@ -72,6 +72,7 @@
 {{end}}
 
 {{if not $c.Self}}
+{{if not $c.Self}}{{with $c.Snap}}<div class="card"><h2>Общие настройки</h2><p class="mute small">{{if not .Follow}}Этот сервер не принимает настройки основного. Включить — на нём <code>[bridge] follow = true</code> и перезапуск.{{else if .SettingsErr}}Ошибка при последнем применении: {{.SettingsErr}}{{else if eq .SettingsVersion $.SharedVersion}}Совпадают с основным сервером (версия {{.SettingsVersion}}): белый список, правила путей, пороги и веса, лестница банов.{{else}}Ждут применения: сервер получит их со следующими данными (версия {{$.SharedVersion}}, у сервера {{if .SettingsVersion}}{{.SettingsVersion}}{{else}}ещё нет{{end}}).{{end}}</p></div>{{end}}{{end}}
 <div class="card"><h2>Журнал команд</h2><div class="list">
 {{range .History}}<div class="li"><span>{{date .Issued}}</span><b>{{.KindText}}</b><span class="ip">{{.Arg}}{{with .TTL}} · {{.}}{{end}}</span><span class="chip {{if eq .Status "ok"}}c-ok{{else if eq .Status "wait"}}c-w{{else}}c-ban{{end}}">{{.StatusText}}</span><span class="mute grow">{{.By}} с {{.From}}{{with .Msg}} — {{.}}{{end}}</span></div>
 {{else}}<p class="empty">Команд ещё не было.</p>{{end}}

@@ -143,6 +143,9 @@ type Config struct {
 		// v0.8.1 «Шлюз»: второй сервер пускает в свою панель людей, вошедших в
 		// основную (подписанный заголовок через туннель с петли).
 		Gateway bool `toml:"gateway"`
+		// v0.8.2: принимать общие настройки основной панели (белый список,
+		// правила путей, пороги и веса, лестница банов).
+		Follow bool `toml:"follow"`
 		// Основная панель: адрес её самой и шаблон адресов панелей вторых
 		// серверов, %d — номер сервера.
 		PanelURL string `toml:"panel_url"`
@@ -281,6 +284,9 @@ func (c Config) validateBridge() error {
 	}
 	if len(b.Control) > 0 && b.URL == "" {
 		return fmt.Errorf("bridge.control: команды принимает только второй сервер — нужен bridge.url")
+	}
+	if b.Follow && b.URL == "" {
+		return fmt.Errorf("bridge.follow: общие настройки принимает только второй сервер — нужен bridge.url")
 	}
 	if b.Gateway && b.URL == "" {
 		return fmt.Errorf("bridge.gateway: пускать через основную панель может только второй сервер — нужен bridge.url")
