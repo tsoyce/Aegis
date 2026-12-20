@@ -412,3 +412,28 @@ func (l *Learner) Campaigns() []Campaign {
 	defer l.mu.Unlock()
 	return append([]Campaign(nil), l.model.Campaigns...)
 }
+
+// Campaign — кампания действующей модели по номеру.
+func (l *Learner) Campaign(id int) (Campaign, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, c := range l.model.Campaigns {
+		if c.ID == id {
+			return c, true
+		}
+	}
+	return Campaign{}, false
+}
+
+// SafeIn — v0.8: в сети есть адрес со стажем, свой или снятый с бана руками.
+// Такую сеть бан кампании обходит: там живут люди.
+func (l *Learner) SafeIn(p netip.Prefix) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for ip := range l.safe {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
