@@ -133,3 +133,23 @@ func TestSections(t *testing.T) {
 		t.Errorf("экран белого списка")
 	}
 }
+
+// v0.6.3: карточка адреса с историей отдаётся целиком. До 0.6.3 строка истории
+// (шаблон "row" в ip.html) обращалась к .Snap и падала на store.Row.
+func TestIPCardHistory(t *testing.T) {
+	s, _ := setup(t)
+	h := s.Panel()
+	c := pwLogin(t, h)
+	now := time.Now()
+	s.S.Batch([]store.Row{
+		{TS: now.Add(-time.Minute), IP: "203.0.113.9", Source: "ssh", Kind: "ssh_fail", User: "admin"},
+		{TS: now, IP: "203.0.113.9", Source: "web", Kind: "web_hit", Site: "shop.example", Path: "/.env", Status: 404},
+	}, nil)
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("GET", "/ip/203.0.113.9", nil)
+	r.AddCookie(c)
+	h.ServeHTTP(w, r)
+	if b := w.Body.String(); w.Code != 200 || !strings.Contains(b, "/.env") || strings.Contains(b, "can't evaluate") {
+		t.Fatalf("карточка адреса: %d %.300s", w.Code, b)
+	}
+}
