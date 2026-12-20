@@ -1,0 +1,7 @@
+{{define "content"}}
+<header class="ph"><div><h1>Журнал действий</h1><p class="sub">Кто и что делал в панели и с сервера: баны, режим, доверие, замок.</p></div></header>
+<div class="card list">
+{{range .Audit}}<div class="li"><span class="t" style="min-width:96px">{{date .At}}</span><b>{{.Action}}</b><span class="ip">{{.Target}}</span><span class="mute small grow">{{.Note}}</span><span class="mute small">{{.Who}}</span></div>
+{{else}}<p class="empty">Пока никто ничего не делал.</p>{{end}}
+</div>
+{{end}}

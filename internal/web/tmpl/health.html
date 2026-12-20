@@ -1,17 +1,12 @@
 {{define "content"}}
-<h1>Здоровье</h1>
-<p class="banner {{if .Bad}}warn{{else}}ok{{end}}">{{if .Bad}}Требует внимания: {{.Bad}}{{else}}Всё в порядке{{end}}</p>
-<div class="card list health">
-{{range .Rows}}<div class="li">
-  <span class="k">{{.K}}</span>
-  <span class="chip {{if .Bad}}c-ban{{else}}c-ok{{end}}">{{if .Bad}}проверить{{else}}норма{{end}}</span>
-  <span class="v grow">{{.V}}</span>
-  {{with .D}}<span class="mute d">{{.}}</span>{{end}}
-</div>{{end}}
-</div>
-<h2>Журнал действий</h2>
+<header class="ph"><div><h1>Здоровье</h1><p class="sub">Жив ли сам страж этого сервера: датчики, очередь, база, фаервол.</p></div></header>
+<p class="banner {{if .Bad}}{{else}}ok{{end}}">{{template "i" (or (and .Bad "alert") "check")}}<span>{{if .Bad}}Требует внимания: {{.Bad}}{{else}}Всё в порядке{{end}}</span></p>
 <div class="card list">
-{{range .Audit}}<div class="li"><span>{{date .At}}</span><span class="mute">{{.Who}}</span><span><b>{{.Action}}</b> {{.Target}}</span><span class="mute grow">{{.Note}}</span></div>
-{{else}}<p class="mute">Пока никто ничего не делал.</p>{{end}}
+{{range .Rows}}<div class="li">
+  <b style="min-width:180px">{{.K}}</b>
+  <span class="chip {{if .Bad}}c-warn{{else}}c-ok{{end}}">{{if .Bad}}проверить{{else}}норма{{end}}</span>
+  <span class="grow">{{.V}}</span>
+  {{with .D}}<span class="mute small" style="flex-basis:100%">{{.}}</span>{{end}}
+</div>{{end}}
 </div>
 {{end}}

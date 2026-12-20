@@ -1,13 +1,13 @@
 {{define "content"}}
-<h1>Доступ к панели</h1>
-{{with .Msg}}<p class="banner ok">{{.}}</p>{{end}}
-<div class="modecard card">
-  <div class="modestate {{if not .OpenUntil.IsZero}}on{{end}}">
-    <span class="k">Замок</span>
-    <span class="v">{{if .OpenUntil.IsZero}}Закрыт{{else}}Открыт до {{hm .OpenUntil}}{{end}}</span>
-    <span class="d">{{if .OpenUntil.IsZero}}Панель видна только с доверенных мест ниже. Остальным — 403 ещё до входа.{{else}}Панель видна всем, но войти можно только через SSO. Замок закроется сам; каждый вход снаружи приходит в Telegram.{{end}}</span>
+<header class="ph"><div><h1>Доступ</h1><p class="sub">Кто видит панель: замок, запомненные устройства и свои сети.</p></div></header>
+{{with .Msg}}<p class="banner ok">{{template "i" "check"}}<span>{{.}}</span></p>{{end}}
+<div class="card shield {{if .OpenUntil.IsZero}}on{{else}}paused{{end}}">
+  <div class="state">
+    <span class="badge">{{template "i" "lock"}}</span>
+    <div><span class="v">{{if .OpenUntil.IsZero}}Замок закрыт{{else}}Открыт до {{hm .OpenUntil}}{{end}}</span>
+    <p class="empty">{{if .OpenUntil.IsZero}}Панель видна только с доверенных мест ниже. Остальным — 403 ещё до входа.{{else}}Панель видна всем, но войти можно только через SSO. Замок закроется сам; каждый вход снаружи приходит в Telegram.{{end}}</p></div>
   </div>
-  <form method="post" class="acts">
+  <form method="post">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     {{if .OpenUntil.IsZero}}
       {{if .SSOReady}}
@@ -21,20 +21,19 @@
   </form>
 </div>
 
-<h2>Ты сейчас</h2>
-<div class="card list">
+<div class="card"><h2>Ты сейчас</h2><div class="list">
   <div class="li"><span class="ip">{{.T.IP}}</span><span class="mute grow">{{.Geo}}</span>
     <span class="chip {{if .T.OK}}c-ok{{else}}c-w{{end}}">{{if .T.OK}}доверено{{else}}не доверено{{end}}</span></div>
   {{if .T.OK}}<div class="li"><span class="mute">{{.T.Why}}</span></div>{{end}}
   {{if not .T.Device}}
-  <form method="post" class="li remember">
+  <form method="post" class="li form">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <input name="note" placeholder="Название, например «телефон»" aria-label="Название устройства" maxlength="60">
     <button class="btn" name="do" value="device">Запомнить это устройство</button>
   </form>
   {{end}}
   {{if not .T.OK}}
-  <form method="post" class="li remember">
+  <form method="post" class="li form">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <input name="note" placeholder="Название, например «офис»" aria-label="Название сети" maxlength="60">
     <button class="btn" name="do" value="net:{{.T.IP}}">Только этот адрес</button>
@@ -42,23 +41,20 @@
   </form>
   <p class="note">Мобильный интернет меняет адрес постоянно — для телефона запоминай устройство, а не сеть. Сеть — для офиса или дома со статическим адресом.</p>
   {{end}}
-</div>
+</div></div>
 
 {{$csrf := .CSRF}}
-<h2>Устройства · {{len .Devs}}</h2>
-<div class="card list">
+<div class="card"><h2>Устройства · {{len .Devs}}</h2><div class="list">
 {{range .Devs}}<div class="li"><span><b>{{if .Note}}{{.Note}}{{else}}без названия{{end}}</b></span>
   <span class="mute grow">с {{date .At}}{{if not .LastUsed.IsZero}} · последний раз {{ago .LastUsed}} с {{.LastIP}}{{end}}</span>
   <form method="post"><input type="hidden" name="csrf" value="{{$csrf}}"><input type="hidden" name="id" value="{{.ID}}"><button class="btn sm" name="do" value="forget">Забыть</button></form></div>
-{{else}}<p class="mute">Нет. Запомни телефон — и панель откроется с него из любой сети.</p>{{end}}
-</div>
-<h2>Сети · {{len .Nets}}</h2>
-<div class="card list">
+{{else}}<p class="empty">Нет. Запомни телефон — и панель откроется с него из любой сети.</p>{{end}}
+</div></div>
+<div class="card"><h2>Сети · {{len .Nets}}</h2><div class="list">
 {{range .Nets}}<div class="li"><span class="ip">{{.Value}}</span><span class="mute grow">{{.Note}} · с {{date .At}}</span>
   <form method="post"><input type="hidden" name="csrf" value="{{$csrf}}"><input type="hidden" name="id" value="{{.ID}}"><button class="btn sm" name="do" value="forget">Забыть</button></form></div>
-{{else}}<p class="mute">Своих сетей нет — действует только белый список Aegis.</p>{{end}}
-</div>
-<h2>Белый список Aegis · тоже доверен</h2>
-<div class="card list">{{range .Allow}}<div class="li"><span class="ip">{{.}}</span></div>{{end}}</div>
-<p class="note">Неиспользуемое 90 дней устройство забывается само. Каждое новое доверие и каждое открытие замка — в журнале («Здоровье») и в Telegram. Аварийно с сервера: <code>aegis panel open 1h</code> / <code>aegis panel lock</code>.</p>
+{{else}}<p class="empty">Своих сетей нет — действует только белый список Aegis.</p>{{end}}
+</div></div>
+<p class="note">Доверены также все адреса из <a href="/allow">белого списка</a> ({{len .Allow}}).</p>
+<p class="note">Неиспользуемое 90 дней устройство забывается само. Каждое новое доверие и каждое открытие замка — в <a href="/audit">журнале действий</a> и в Telegram. Аварийно с сервера: <code>aegis panel open 1h</code> / <code>aegis panel lock</code>.</p>
 {{end}}

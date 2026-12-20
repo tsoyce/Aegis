@@ -1,6 +1,6 @@
 {{define "content"}}
 <div class="login card">
-  <img src="/static/mark.svg" alt="" class="login-mark">
+  <img src="/static/mark.svg" alt="" style="width:72px">
   {{with .Done}}
     <h1>Вход подключён</h1>
     <p>Панель получила реквизиты от {{.AppName}}. Владелец — {{with .Owner}}{{if .Name}}{{.Name}}{{else}}{{.Login}}{{end}}{{end}}.</p>

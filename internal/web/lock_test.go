@@ -82,7 +82,7 @@ func TestPanelLock(t *testing.T) {
 	if pw == nil {
 		t.Fatal("нет сессии по паролю")
 	}
-	if w := do("GET", "/access", home, nil, pw); w.Code != 200 || !strings.Contains(w.Body.String(), "Замок: только доверенные") {
+	if w := do("GET", "/access", home, nil, pw); w.Code != 200 || !strings.Contains(w.Body.String(), "Замок закрыт") {
 		t.Fatalf("экран «Доступ»: %d", w.Code)
 	}
 	// Открыть на час.

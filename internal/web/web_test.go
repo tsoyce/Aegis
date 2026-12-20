@@ -283,9 +283,19 @@ func TestHealth(t *testing.T) {
 	r.AddCookie(w0(t, h))
 	h.ServeHTTP(w, r)
 	body := w.Body.String()
-	for _, want := range []string{"Требует внимания", "permission denied", "tester", "203.0.113.9", "последнее"} {
+	for _, want := range []string{"Требует внимания", "permission denied", "последнее"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("нет %q на экране", want)
+		}
+	}
+	// v0.7: действия людей — в «Панель → Журнал действий».
+	w = httptest.NewRecorder()
+	r = httptest.NewRequest("GET", "/audit", nil)
+	r.AddCookie(w0(t, h))
+	h.ServeHTTP(w, r)
+	for _, want := range []string{"tester", "203.0.113.9", "проверка"} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Errorf("журнал: нет %q", want)
 		}
 	}
 }
