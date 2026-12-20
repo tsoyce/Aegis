@@ -136,9 +136,18 @@ func New(cfg config.Config, st *store.Store, fw ban.Firewall) (*Engine, error) {
 			return m
 		}
 	}
+	if cfg.DataDir != "" {
+		// v0.8: режимы детекторов, выбранные в панели.
+		e.Learn.ModesFile = filepath.Join(cfg.DataDir, "learn-modes.json")
+		if err := e.Learn.LoadModes(); err != nil {
+			log.Printf("опыт: режимы из панели: %v — действуют режимы aegis.toml", err)
+		}
+	}
 	if cfg.Learn.Enabled {
 		if err := e.Learn.Load(time.Now()); err != nil {
 			log.Printf("опыт: загрузка: %v", err)
+		} else if st != nil {
+			e.warmLearn(st, time.Now())
 		}
 	}
 	// v0.7 «осада»: вес «сеть хостинга» ×2, пока она идёт и детектор в бою.
@@ -147,6 +156,13 @@ func New(cfg config.Config, st *store.Store, fw ban.Firewall) (*Engine, error) {
 			return 2
 		}
 		return 1
+	}
+	// v0.8: резкий сдвиг за ночь — снимок закреплён, человеку сообщение.
+	e.Learn.OnDrift = func(why string) {
+		txt := "опыт: резкий сдвиг модели (" + why + ") — новые баллы не применены, действует прежний снимок. Проверьте экран «Опыт» и снимите закрепление, если всё в порядке."
+		log.Print(txt)
+		e.Notify.Now("⚠ " + txt)
+		e.hook("learn_drift", map[string]any{"why": why})
 	}
 	e.Learn.OnSiege = func(on bool, k int, norm float64, active bool) {
 		txt := learn.SiegeText(k, norm, active)
@@ -330,6 +346,9 @@ func (e *Engine) Run(ctx context.Context) {
 						st.Model, st.Labels, st.Bad, st.Good, st.Voters, st.Features, st.Active, st.Campaigns, st.Took.Round(time.Millisecond))
 					if st.Frozen != "" {
 						log.Printf("опыт: совет и бой заморожены — %s", st.Frozen)
+					}
+					if st.Hold != "" {
+						log.Printf("опыт: снимок закреплён — %s", st.Hold)
 					}
 				}()
 			}
@@ -968,4 +987,24 @@ func (e *Engine) Tracked() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.Scorer.Len()
+}
+
+// warmLearn — v0.8: память дня из базы событий после перезапуска.
+func (e *Engine) warmLearn(st *store.Store, now time.Time) {
+	t0, n := time.Now(), 0
+	err := st.EachEvent(e.Learn.WarmSince(now), func(r store.Row) error {
+		ip, err := netip.ParseAddr(r.IP)
+		if err != nil || r.TS.After(now) {
+			return nil
+		}
+		n++
+		e.Learn.Warm(event.Event{Time: r.TS, Source: event.Source(r.Source), Kind: event.Kind(r.Kind), IP: ip,
+			Site: r.Site, Verb: r.Verb, Path: r.Path, Status: r.Status, UA: r.UA})
+		return nil
+	})
+	if err != nil {
+		log.Printf("опыт: память дня: %v", err)
+		return
+	}
+	log.Printf("опыт: память дня восстановлена — %d событий за %s", n, time.Since(t0).Round(time.Millisecond))
 }

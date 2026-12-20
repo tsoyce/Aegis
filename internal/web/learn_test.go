@@ -146,7 +146,29 @@ func TestLearnScreen(t *testing.T) {
 	if l := post("do=camp_good&camp=1"); !strings.Contains(l, "К-1: свои") {
 		t.Fatalf("кампания: %s", l)
 	}
-	if a, _ := e.Store.Audit(10); len(a) < 2 {
+	// v0.8: режим детектора из панели.
+	if l := post("do=mode&det=paths&mode=advise"); !strings.Contains(l, "Пути: вполсилы") || e.Learn.Mode("paths") != "advise" {
+		t.Fatalf("режим: %s (%s)", l, e.Learn.Mode("paths"))
+	}
+	if l := post("do=mode&det=siege&mode=advise"); !strings.Contains(l, "siege") || e.Learn.Mode("siege") != "shadow" {
+		t.Fatalf("siege=advise: %s", l)
+	}
+	if l := post("do=hold"); !strings.Contains(l, "Снимок закреплён") || !strings.Contains(get(), "Снимок модели закреплён") {
+		t.Fatalf("закрепить: %s", l)
+	}
+	if l := post("do=release"); !strings.Contains(l, "Закрепление снято") {
+		t.Fatalf("снять: %s", l)
+	}
+	if l := post("do=rollback&version=7"); !strings.Contains(l, "снимка 7 нет") {
+		t.Fatalf("откат к несуществующему: %s", l)
+	}
+	if l := post("do=camp_ban&camp=1"); !strings.Contains(l, "К-1: в бане сетей 30") {
+		t.Fatalf("бан кампании: %s", l)
+	}
+	if !strings.Contains(get(), "выбрано в панели") {
+		t.Fatal("не видно, что режим выбран в панели")
+	}
+	if a, _ := e.Store.Audit(10); len(a) < 3 {
 		t.Fatalf("нет записей в журнале действий: %+v", a)
 	}
 	if !strings.Contains(get(), "в правилах") {

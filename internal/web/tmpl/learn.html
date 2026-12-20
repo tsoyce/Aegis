@@ -6,6 +6,7 @@
 {{if .Frozen}}<p class="banner warn">{{template "i" "alert"}}<span>Влияние на счёт приостановлено: {{.Frozen}}. Опыт только наблюдает и в счёт не идёт.</span></p>
 {{else if .Live}}<p class="banner ok">{{template "i" "shield"}}<span>Опыт влияет на счёт: включённые детекторы добавляют до +{{printf "%.0f" .St.Cap}}. Сам по себе опыт никого не банит.</span></p>
 {{else}}<p class="banner">{{template "i" "chart"}}<span>Все детекторы только наблюдают: опыт записывает, сколько добавил бы, но на счёт и баны это не влияет.</span></p>{{end}}
+{{if .Hold}}<p class="banner warn">{{template "i" "alert"}}<span>Снимок модели закреплён с {{date .HoldAt}}: {{.Hold}}. Ночи продолжают копить счёт, но баллы не меняются, пока закрепление не снимут.</span></p>{{end}}
 
 <div class="card">
 <div class="ch"><h2>Качество за 14 дней</h2><span class="chip c-h">модель {{.St.Model}}{{if not .St.ModelAt.IsZero}} · {{date .St.ModelAt}}{{end}}</span></div>
@@ -19,12 +20,25 @@
 </div>
 </div>
 
+{{if .Versions}}<div class="card">
+<div class="ch"><h2>Снимки модели</h2>
+  <form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}">{{if .Hold}}<button class="btn sm" name="do" value="release">Снять закрепление</button>{{else}}<button class="btn sm" name="do" value="hold">Закрепить действующий</button>{{end}}</form></div>
+<div class="list">
+{{range .Versions}}<div class="li"><b>Снимок {{.Version}}</b>{{if .Current}}<span class="chip c-ok">действует</span>{{end}}<span class="mute small grow">{{date .At}} · признаков {{.Active}} · сумма баллов {{printf "%.0f" .Mass}}</span>
+  {{if not .Current}}<form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="version" value="{{.Version}}"><button class="btn sm" name="do" value="rollback">Откатить к нему</button></form>{{end}}</div>{{end}}
+</div>
+<p class="mute small">Хранятся пять последних снимков. Откат возвращает баллы и кампании выбранного снимка и закрепляет его. Если за ночь модель резко меняется, она закрепляется сама и присылает сообщение.</p>
+</div>{{end}}
+
 <div class="card">
 <div class="ch"><h2>Детекторы</h2></div>
 <div class="list">
-{{range .Dets}}<div class="li"><b>{{.Name}}</b><span class="chip {{.Class}}">{{.ModeText}}</span><span class="mute small grow">{{.What}}</span></div>{{end}}
+{{range .Dets}}<div class="li"><b>{{.Name}}</b><span class="chip {{.Class}}">{{.ModeText}}</span><span class="mute small grow">{{.What}}{{if .Over}} · выбрано в панели{{end}}</span>
+  {{if $.St.Enabled}}<form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="do" value="mode"><input type="hidden" name="det" value="{{.Det}}">
+  <select name="mode" aria-label="Режим: {{.Name}}">{{$m := .Mode}}{{range .Opts}}<option value="{{.V}}" {{if eq .V $m}}selected{{end}} {{if .Off}}disabled{{end}}>{{.T}}</option>{{end}}</select>
+  <button class="btn sm">Сменить</button></form>{{end}}</div>{{end}}
 </div>
-<p class="mute small">Режим меняется в конфиге, <code>[learn.detectors]</code>: off · shadow · advise · active. advise добавляет до половины предела детектора, active — весь предел.</p>
+<p class="mute small">«Вполсилы» добавляет к счёту до половины предела детектора, «в полную силу» — весь предел. Пока страж качества держит заморозку, эти два режима недоступны{{if .Frozen}} ({{.Frozen}}){{end}}. Волна атак от точности модели не зависит. Выбор панели действует поверх <code>[learn.detectors]</code> в aegis.toml и сохраняется при перезапуске.</p>
 </div>
 
 <div class="card">
@@ -68,7 +82,8 @@
   <form method="post"><input type="hidden" name="csrf" value="{{$csrf}}"><input type="hidden" name="camp" value="{{.ID}}">
     {{if ne .Verdict "bad"}}<button class="btn sm" name="do" value="camp_bad">Это сканеры</button>{{end}}
     {{if ne .Verdict "good"}}<button class="btn sm" name="do" value="camp_good">Это свои</button>{{end}}
-    {{if .Verdict}}<button class="btn sm" name="do" value="camp_clear">Сбросить</button>{{end}}</form>
+    {{if .Verdict}}<button class="btn sm" name="do" value="camp_clear">Сбросить</button>{{end}}
+    {{if and .NetL (ne .Verdict "good")}}<button class="btn sm pri" name="do" value="camp_ban" title="Это сканеры: сети кампании в бан по лестнице, свои сети обходятся">Забанить сети ({{len .NetL}})</button>{{end}}</form>
 </div>{{else}}<p class="mute">Кампаний пока нет: их ищут каждую ночь среди посетителей за сутки.</p>{{end}}
 </div>
 </div>

@@ -9,6 +9,7 @@ package engine
 
 import (
 	"fmt"
+	"net/netip"
 	"sort"
 	"strings"
 
@@ -35,6 +36,9 @@ type Proposal struct {
 // каталог (/.hg/hgrc → /.hg/), иначе точный путь. Шаблоны с {n} и {h} и
 // слишком короткие пути не предлагаются.
 func ruleFor(path string) string {
+	if browserFile(path) {
+		return ""
+	}
 	if strings.ContainsAny(path, "{}") || len(path) < 4 || !strings.HasPrefix(path, "/") {
 		return ""
 	}
@@ -47,6 +51,24 @@ func ruleFor(path string) string {
 		}
 	}
 	return "=" + path
+}
+
+// browserFile — v0.8: файлы, которые честно просят браузеры, приложения и
+// поисковики (замер 21.12: /manifest.json и /asset-manifest.json попали в
+// предложения — 20 из 20 гостей плохие, но сайт без манифеста отдаёт 404 и
+// обычному посетителю). Правило на них ударило бы по людям — не предлагаем.
+func browserFile(path string) bool {
+	p := strings.ToLower(path)
+	if strings.HasPrefix(p, "/.well-known/") || strings.HasPrefix(p, "/apple-touch-icon") || strings.HasPrefix(p, "/favicon") {
+		return true
+	}
+	switch p {
+	case "/manifest.json", "/asset-manifest.json", "/site.webmanifest", "/manifest.webmanifest",
+		"/robots.txt", "/sitemap.xml", "/sitemap_index.xml", "/browserconfig.xml", "/ads.txt", "/app-ads.txt",
+		"/humans.txt", "/security.txt", "/sw.js", "/service-worker.js", "/serviceworker.js", "/opensearch.xml", "/crossdomain.xml":
+		return true
+	}
+	return false
 }
 
 // Proposals — что опыт предлагает добавить в правила сейчас.
@@ -86,7 +108,7 @@ func (e *Engine) Proposals() []Proposal {
 	out := make([]Proposal, 0, len(by))
 	for _, p := range by {
 		sort.Strings(p.Paths)
-		p.Text = fmt.Sprintf("%.0f из %.0f гостей были плохими", p.Bad, p.Seen)
+		p.Text = fmt.Sprintf("%.0f из %.0f посетителей были атакующими", p.Bad, p.Seen)
 		out = append(out, *p)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -107,6 +129,9 @@ func (e *Engine) DecideRule(rule, state, who string) error {
 	}
 	if !strings.HasPrefix(strings.TrimPrefix(rule, "="), "/") || len(rule) > 200 || strings.ContainsAny(rule, " \t\n{}") {
 		return fmt.Errorf("шаблон %q: нужен путь от /", rule)
+	}
+	if state == "accept" && browserFile(strings.TrimPrefix(rule, "=")) {
+		return fmt.Errorf("%s просят обычные браузеры — правилом не делаем", strings.TrimPrefix(rule, "="))
 	}
 	if err := e.Store.SetRulePath(store.RulePath{Path: rule, State: state, At: e.Now(), Who: who}); err != nil {
 		return err
@@ -134,4 +159,41 @@ func (e *Engine) applyRulePaths() {
 	e.mu.Lock()
 	e.Scorer.Scanner = list
 	e.mu.Unlock()
+}
+
+// CampaignBan — итог бана сетей кампании.
+type CampaignBan struct {
+	Banned, Skipped []string
+}
+
+// BanCampaign — v0.8: человек решил «это сканеры» — сети кампании в бан по
+// лестнице, кампания получает вердикт bad. Сети со своими и с людьми со
+// стажем обходятся; белый список не пустит бан сам (ban.ErrAllowed).
+func (e *Engine) BanCampaign(id int, who string) (CampaignBan, error) {
+	var r CampaignBan
+	c, ok := e.Learn.Campaign(id)
+	if !ok {
+		return r, fmt.Errorf("кампании К-%d нет в действующей модели", id)
+	}
+	if len(c.NetL) == 0 {
+		return r, fmt.Errorf("у К-%d нет списка сетей", id)
+	}
+	e.Learn.SetVerdict(id, "bad")
+	note := fmt.Sprintf("кампания К-%d (%s)", id, who)
+	for _, n := range c.NetL {
+		p, err := netip.ParsePrefix(n)
+		if err != nil {
+			continue
+		}
+		if e.Learn.SafeIn(p) {
+			r.Skipped = append(r.Skipped, n+": там свои или давние посетители")
+			continue
+		}
+		if _, err := e.ManualBanNet(p, 0, note); err != nil {
+			r.Skipped = append(r.Skipped, n+": "+err.Error())
+			continue
+		}
+		r.Banned = append(r.Banned, p.Masked().String())
+	}
+	return r, nil
 }

@@ -132,6 +132,7 @@ type SleepStats struct {
 	// v0.7
 	Campaigns int           `json:"campaigns"`
 	Frozen    string        `json:"frozen,omitempty"`
+	Hold      string        `json:"hold,omitempty"` // v0.8
 	Took      time.Duration `json:"took"`
 }
 
@@ -301,7 +302,7 @@ func (l *Learner) Sleep(now time.Time) SleepStats {
 	st.Voters = len(ipsL) + len(rest)
 	// 3а. v0.7: кампании — по гостям суток, до уборки памяти.
 	var camps []Campaign
-	if l.Cfg.Mode(DetCampaign) != ModeOff {
+	if l.mode(DetCampaign) != ModeOff {
 		camps = l.campaigns(labs, now)
 	}
 	st.Campaigns = 0
@@ -358,8 +359,22 @@ func (l *Learner) Sleep(now time.Time) SleepStats {
 			m.Points[k] = Point{P: round1(f.pts), Bad: round1(f.bad), Seen: round1(f.seen), Good: round1(f.good)}
 		}
 	}
+	// 5а. v0.8: закреплённый снимок держит баллы; резкий сдвиг закрепляет сам.
+	var drift string
+	if l.model.Hold == "" && !l.model.Accepted {
+		drift = driftOf(l.model, m)
+		if drift != "" {
+			m.Hold, m.HoldAt = "резкий сдвиг: "+drift, now
+		}
+	} else {
+		m.Hold, m.HoldAt = l.model.Hold, l.model.HoldAt
+	}
+	if m.Hold != "" {
+		m.Points, m.Campaigns = l.model.Points, l.model.Campaigns
+		l.pinPoints(m.Points)
+	}
 	l.model = m
-	st.Model, st.Features, st.Active, st.Frozen = m.Version, len(l.feats), len(m.Points), m.Frozen
+	st.Model, st.Features, st.Active, st.Frozen, st.Hold = m.Version, len(l.feats), len(m.Points), m.Frozen, m.Hold
 	// 6. Уборка памяти.
 	l.pruneVisitors(now.Add(-24 * time.Hour))
 	l.pruneSighted(now)
@@ -413,7 +428,11 @@ func (l *Learner) Sleep(now time.Time) SleepStats {
 	}
 	l.mu.Lock()
 	l.sleeping = false
+	cb := l.OnDrift
 	l.mu.Unlock()
+	if drift != "" && cb != nil {
+		cb(drift)
+	}
 	st.Took = time.Since(start)
 	return st
 }

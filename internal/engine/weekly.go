@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/tsoyce/aegis/internal/learn"
 )
 
 func (e *Engine) Weekly(now time.Time) string {
@@ -83,7 +85,62 @@ func (e *Engine) Weekly(now time.Time) string {
 		}
 		fmt.Fprintf(&b, "Боты: %s.\n", strings.Join(t, ", "))
 	}
+	e.weeklyLearn(&b, now)
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// weeklyLearn — v0.8: «Опыт» в недельном отчёте: что выучено, насколько
+// точно и что ждёт решения человека.
+func (e *Engine) weeklyLearn(b *strings.Builder, now time.Time) {
+	if !e.Cfg.Learn.Enabled {
+		return
+	}
+	st := e.Learn.Status(now)
+	fmt.Fprintf(b, "\nОпыт: модель %d, действует признаков %s.\n", st.Model, n(st.Active))
+	if m := st.Metrics; m != nil && m.Raised > 0 {
+		fmt.Fprintf(b, "За 14 дней поднял %s адресов, подтвердилось %.0f%%, раньше правил %s, ложных на своих %d.\n",
+			n(m.Raised), m.Precision*100, n(m.Early), m.FalseSafe)
+	}
+	live := 0
+	for _, d := range learn.Detectors {
+		if md := e.Learn.Mode(d); d != learn.DetSiege && (md == learn.ModeAdvise || md == learn.ModeActive) {
+			live++
+		}
+	}
+	switch f := e.Learn.Frozen(); {
+	case f != "":
+		fmt.Fprintf(b, "Влияние на счёт приостановлено: %s.\n", f)
+	case live == 0:
+		b.WriteString("Все детекторы только наблюдают.\n")
+	default:
+		fmt.Fprintf(b, "Влияют на счёт детекторов: %d.\n", live)
+	}
+	if h, _ := e.Learn.HoldInfo(); h != "" {
+		fmt.Fprintf(b, "Снимок закреплён: %s.\n", h)
+	}
+	camps, open := 0, 0
+	for _, c := range e.Learn.Campaigns() {
+		if c.P > 0 || c.Verdict == "bad" {
+			camps++
+		}
+		if c.Verdict == "" {
+			open++
+		}
+	}
+	if camps > 0 {
+		fmt.Fprintf(b, "Кампаний: %d, ждут решения: %d.\n", camps, open)
+	}
+	if ps := e.Proposals(); len(ps) > 0 {
+		var t []string
+		for i, p := range ps {
+			if i == 3 {
+				t = append(t, "…")
+				break
+			}
+			t = append(t, p.Rule)
+		}
+		fmt.Fprintf(b, "Предложений правил: %d (%s) — экран «Опыт».\n", len(ps), strings.Join(t, ", "))
+	}
 }
 
 // n — число с пробелами по тысячам.

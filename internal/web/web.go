@@ -252,7 +252,7 @@ func (s *Server) Control() http.Handler {
 	m.HandleFunc("GET /api/learn", func(w http.ResponseWriter, r *http.Request) {
 		now := time.Now()
 		writeJSON(w, 200, map[string]any{"status": s.E.Learn.Status(now), "top": s.E.Learn.Top(15),
-			"frozen": s.E.Learn.Frozen(), "siege": s.E.Learn.SiegeInfo(now), "campaigns": s.E.Learn.Campaigns(),
+			"frozen": s.E.Learn.Frozen(), "hold": hold(s.E.Learn), "siege": s.E.Learn.SiegeInfo(now), "campaigns": s.E.Learn.Campaigns(),
 			"proposals": s.E.Proposals()})
 	})
 	m.HandleFunc("GET /api/learn/ip/{ip}", func(w http.ResponseWriter, r *http.Request) {

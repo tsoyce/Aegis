@@ -119,7 +119,7 @@ func (s *siege) roll(t time.Time) {
 // Attack — адрес только что получил атакующую причину правил (перебор SSH,
 // сканер). Свои сюда не попадают: их зовущий не передаёт.
 func (l *Learner) Attack(ip netip.Addr, t time.Time) {
-	if !l.Cfg.Enabled || l.Cfg.Mode(DetSiege) == ModeOff || !ip.IsValid() {
+	if !l.Cfg.Enabled || l.mode(DetSiege) == ModeOff || !ip.IsValid() {
 		return
 	}
 	l.mu.Lock()
@@ -137,7 +137,7 @@ func (l *Learner) Attack(ip netip.Addr, t time.Time) {
 			if !t.Before(s.until) {
 				s.started, s.peak, s.norm = t, k, norm
 				if l.OnSiege != nil {
-					cb, active := l.OnSiege, l.Cfg.Mode(DetSiege) == ModeActive
+					cb, active := l.OnSiege, l.mode(DetSiege) == ModeActive
 					fire = func() { cb(true, k, norm, active) }
 				}
 			}
@@ -157,18 +157,18 @@ func (l *Learner) Attack(ip netip.Addr, t time.Time) {
 
 // Siege — идёт ли осада в момент t и действует ли она на счёт.
 func (l *Learner) Siege(t time.Time) (on, active bool) {
-	if !l.Cfg.Enabled || l.Cfg.Mode(DetSiege) == ModeOff {
+	if !l.Cfg.Enabled || l.mode(DetSiege) == ModeOff {
 		return false, false
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	on = t.Before(l.siege.until)
-	return on, on && l.Cfg.Mode(DetSiege) == ModeActive
+	return on, on && l.mode(DetSiege) == ModeActive
 }
 
 // SiegeInfo — состояние для панели.
 func (l *Learner) SiegeInfo(t time.Time) SiegeState {
-	st := SiegeState{Mode: l.Cfg.Mode(DetSiege)}
+	st := SiegeState{Mode: l.mode(DetSiege)}
 	if !l.Cfg.Enabled {
 		st.Mode = ModeOff
 		return st

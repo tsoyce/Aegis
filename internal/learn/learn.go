@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tsoyce/aegis/internal/event"
@@ -112,6 +113,11 @@ func (c Config) Validate(limit float64) error {
 	if c.NMin < 1 || c.MaxStep <= 0 || c.MaxIPs < 100 {
 		return fmt.Errorf("learn: n_min ≥ 1, max_step > 0, max_ips ≥ 100")
 	}
+	return c.validModes()
+}
+
+// validModes — детекторы и их режимы.
+func (c Config) validModes() error {
 	for d, m := range c.Detectors {
 		if _, ok := detCap[d]; !ok {
 			return fmt.Errorf("learn.detectors: неизвестный детектор %q (есть %s)", d, strings.Join(Detectors, ", "))
@@ -160,6 +166,13 @@ type Model struct {
 	NextCamp  int        `json:"next_campaign,omitempty"`
 	// Frozen — v0.7: страж качества остановил совет и бой (тень идёт).
 	Frozen string `json:"frozen,omitempty"`
+	// Hold — v0.8: снимок закреплён (откат человеком или резкий сдвиг):
+	// ночи копят счётчики, но баллы не меняются, пока закрепление не снимут.
+	Hold   string    `json:"hold,omitempty"`
+	HoldAt time.Time `json:"hold_at,omitempty"`
+	// Accepted — закрепление снял человек: следующая ночь сдвиг не судит,
+	// иначе снимок закреплялся бы снова от того же прежнего.
+	Accepted bool `json:"accepted,omitempty"`
 
 	campIdx map[string][]int // путь → индексы кампаний; строится по снимку
 }
@@ -247,6 +260,11 @@ type Learner struct {
 	siege     siege
 	intelQ    []Sighting              // v0.7: свои свежие улики для моста
 	sighted   map[netip.Addr]Sighting // v0.7: улики других серверов
+	// OnDrift — v0.8: ночь дала резкий сдвиг, снимок закреплён.
+	OnDrift func(text string)
+	// ModesFile — v0.8: файл режимов, выбранных в панели ("" — не хранить).
+	ModesFile string
+	modes     atomic.Pointer[map[string]string]
 	// OnSiege — v0.7: осада началась (on) или кончилась; для Telegram и журнала.
 	OnSiege func(on bool, k int, norm float64, active bool)
 }
@@ -320,25 +338,7 @@ func (l *Learner) Observe(ev event.Event, own bool, rule float64) float64 {
 		return 0
 	}
 	v.hits++
-	if ev.Source == event.SourceWeb {
-		if len(v.paths) < maxPaths {
-			k := PathKey(ev.Path)
-			dup := false
-			for _, p := range v.paths {
-				if p == k {
-					dup = true
-					break
-				}
-			}
-			if !dup {
-				v.paths = append(v.paths, k)
-				v.miss = append(v.miss, ev.Status >= 400 && ev.Status < 500)
-			}
-		}
-		if v.client == "" {
-			v.client = ClientKey(ev.UA)
-		}
-	}
+	v.see(ev)
 	if own {
 		l.label(ev.IP, false, 1, "own", ev.Time)
 	}
@@ -409,18 +409,18 @@ func (l *Learner) eval(v *visitor, ip netip.Addr, now time.Time) (float64, float
 			continue
 		}
 		d := detector(k)
-		if l.Cfg.Mode(d) == ModeOff {
+		if l.mode(d) == ModeOff {
 			continue
 		}
 		rs = append(rs, Reason{Det: d, Key: k, Text: text(k, pt), Points: pt.P})
 	}
-	if l.Cfg.Mode(DetCampaign) != ModeOff {
+	if l.mode(DetCampaign) != ModeOff {
 		if c, n := l.model.match(v.paths); c != nil {
 			rs = append(rs, Reason{Det: DetCampaign, Key: kCamp + strconv.Itoa(c.ID), Points: c.P,
 				Text: fmt.Sprintf("похож на кампанию К-%d: %d путей из её набора, %d адресов, %d сетей", c.ID, n, int(c.Size+0.5), c.Nets)})
 		}
 	}
-	if l.Cfg.Mode(DetRecidive) != ModeOff {
+	if l.mode(DetRecidive) != ModeOff {
 		if s, ok := l.sighted[ip]; ok && now.Sub(s.At) <= sightedFor && !s.At.After(now.Add(5*time.Minute)) {
 			rs = append(rs, Reason{Det: DetRecidive, Key: "peer:" + s.Server, Points: sightedPts,
 				Text: fmt.Sprintf("замечен на сервере %s: %s, %s назад", s.Server, sourceText(s.Source), ago(now.Sub(s.At)))})
@@ -457,7 +457,7 @@ func (l *Learner) eval(v *visitor, ip netip.Addr, now time.Time) (float64, float
 			r.Points = room
 		}
 		sum[r.Det] += r.Points
-		r.Mode = l.Cfg.Mode(r.Det)
+		r.Mode = l.mode(r.Det)
 		if l.model.Frozen == "" {
 			switch r.Mode {
 			case ModeActive:
@@ -499,13 +499,13 @@ func text(k string, p Point) string {
 	name := k[2:]
 	switch k[:2] {
 	case kPath:
-		return fmt.Sprintf("путь %s: %d из %d гостей были плохими", name, b, s)
+		return fmt.Sprintf("путь %s: %d из %d посетителей были атакующими", name, b, s)
 	case kNet:
-		return fmt.Sprintf("сеть %s: %d из %d гостей плохие", name, b, s)
+		return fmt.Sprintf("сеть %s: %d из %d посетителей атакующие", name, b, s)
 	case kASN:
-		return fmt.Sprintf("сеть %s: %d из %d гостей плохие", name, b, s)
+		return fmt.Sprintf("сеть %s: %d из %d посетителей атакующие", name, b, s)
 	case kClient:
-		return fmt.Sprintf("клиент %s: %d из %d таких гостей были плохими", name, b, s)
+		return fmt.Sprintf("клиент %s: %d из %d таких посетителей были атакующими", name, b, s)
 	}
 	return k
 }
@@ -605,4 +605,68 @@ func (l *Learner) Explain(ip netip.Addr, now time.Time) Assessment {
 		a.Mode = "live"
 	}
 	return a
+}
+
+// Warm — v0.8: восстановить память дня после перезапуска. Посетители живут
+// только в памяти, и выкладка перед сном стирала день: кампании и голоса
+// считались по минутам. Событие из базы кладёт путь и клиента, но не ставит
+// меток, не пишет тень и не трогает волну атак — они уже записаны.
+func (l *Learner) Warm(ev event.Event) {
+	if !l.Cfg.Enabled || !ev.IP.IsValid() {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	v := l.visit(ev.IP, ev.Time)
+	if v == nil {
+		return
+	}
+	v.hits++
+	v.see(ev)
+}
+
+// see — путь и клиент посетителя из веб-события.
+func (v *visitor) see(ev event.Event) {
+	if ev.Source != event.SourceWeb {
+		return
+	}
+	if len(v.paths) < maxPaths {
+		k := PathKey(ev.Path)
+		dup := false
+		for _, p := range v.paths {
+			if p == k {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			v.paths = append(v.paths, k)
+			v.miss = append(v.miss, ev.Status >= 400 && ev.Status < 500)
+		}
+	}
+	if v.client == "" {
+		v.client = ClientKey(ev.UA)
+	}
+}
+
+// WarmSince — с какого момента восстанавливать день: с прошлого сна, но не
+// дальше суток назад.
+func (l *Learner) WarmSince(now time.Time) time.Time {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	from := now.Add(-24 * time.Hour)
+	if l.lastSleep.After(from) {
+		from = l.lastSleep
+	}
+	return from
+}
+
+// PathsOf — сколько разных путей помнит слой у адреса (для проверок).
+func (l *Learner) PathsOf(ip netip.Addr) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if v := l.ips[ip]; v != nil {
+		return len(v.paths)
+	}
+	return 0
 }
