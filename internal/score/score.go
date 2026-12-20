@@ -112,6 +112,9 @@ type Scorer struct {
 	MaxIPs   int      // предел адресов в памяти
 	// Geo — v0.3: сеть адреса: подпись и «хостинг ли». nil — без гео.
 	Geo func(netip.Addr) (org string, hosting bool)
+	// DCBoost — v0.7 «осада»: множитель веса «сеть хостинга» в момент t
+	// (2 во время осады в бою, иначе 1). nil — 1.
+	DCBoost func(time.Time) float64
 
 	ips map[netip.Addr]*State
 }
@@ -239,10 +242,22 @@ func (s *Scorer) web(st *State, ev event.Event) {
 
 // scannerHit — найденный шаблон или "". Для точечных файлов (/.env, /.git)
 // не важен ответ сервера; для остальных — только 4xx, чтобы живой
-// phpMyAdmin своего сайта не копил счёт.
+// phpMyAdmin своего сайта не копил счёт. v0.7: шаблон «=/путь» — точное
+// совпадение пути без query (так приходят принятые предложения опыта:
+// «/old» не должен ловить «/older-posts»).
 func (s *Scorer) scannerHit(path string, status int) string {
 	l := strings.ToLower(path)
+	bare := l
+	if i := strings.IndexAny(bare, "?#"); i >= 0 {
+		bare = bare[:i]
+	}
 	for _, p := range s.Scanner {
+		if strings.HasPrefix(p, "=") {
+			if bare == strings.ToLower(p[1:]) && (strings.HasPrefix(p, "=/.") || status >= 400) {
+				return p[1:]
+			}
+			continue
+		}
 		if strings.Contains(l, strings.ToLower(p)) {
 			if strings.HasPrefix(p, "/.") || status >= 400 {
 				return p
@@ -251,6 +266,9 @@ func (s *Scorer) scannerHit(path string, status int) string {
 	}
 	return ""
 }
+
+// Covers — v0.7: путь уже ловится правилами (при ответе 404).
+func (s *Scorer) Covers(path string) bool { return s.scannerHit(path, 404) != "" }
 
 // FakeBot — назвался поисковиком, DNS не сошёлся.
 func (s *Scorer) FakeBot(ip netip.Addr, t time.Time, name, host string) *State {
@@ -289,7 +307,14 @@ func (s *Scorer) add(st *State, t time.Time, key, text string, pts float64) {
 		st.geoDone = true
 		if st.BotOK != bots.Genuine {
 			if org, dc := s.Geo(st.IP); dc {
-				s.add(st, t, "dc", "сеть хостинга: "+org, s.W.DataCenter)
+				w, txt := s.W.DataCenter, "сеть хостинга: "+org
+				if s.DCBoost != nil {
+					if b := s.DCBoost(t); b > 1 {
+						w *= b
+						txt += " (осада: вес ×2)"
+					}
+				}
+				s.add(st, t, "dc", txt, w)
 			}
 		}
 	}

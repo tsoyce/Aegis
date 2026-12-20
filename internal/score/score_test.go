@@ -204,3 +204,24 @@ func TestDataCenter(t *testing.T) {
 		}
 	}
 }
+
+// v0.7: «=/путь» — точное совпадение (принятые предложения опыта):
+// «/old» не ловит «/older-posts» и живую страницу с ответом 200.
+func TestExactScannerRule(t *testing.T) {
+	s := New()
+	s.Scanner = []string{"=/old", "=/.secret"}
+	cases := []struct {
+		path   string
+		status int
+		want   bool
+	}{
+		{"/old", 404, true}, {"/OLD?x=1", 404, true}, {"/old", 200, false},
+		{"/older-posts", 404, false}, {"/a/old", 404, false},
+		{"/.secret", 200, true}, // точечный файл — при любом ответе
+	}
+	for _, c := range cases {
+		if got := s.scannerHit(c.path, c.status) != ""; got != c.want {
+			t.Errorf("%s %d: %v, ждали %v", c.path, c.status, got, c.want)
+		}
+	}
+}

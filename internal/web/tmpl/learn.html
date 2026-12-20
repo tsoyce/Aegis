@@ -1,0 +1,73 @@
+{{define "content"}}
+<h1>Опыт</h1>
+{{with .Msg}}<p class="banner ok">{{.}}</p>{{end}}
+{{if not .St.Enabled}}<p class="banner">Слой «Опыт» выключен. Включить: <code>[learn] enabled = true</code> в конфиге и перезапуск агента.</p>
+{{else}}
+{{if .Frozen}}<p class="banner warn">Совет и бой заморожены: {{.Frozen}}. Опыт работает в тени, в счёт не идёт.</p>
+{{else if .Live}}<p class="banner ok">Опыт участвует в счёте: детекторы в совете и бою добавляют до +{{printf "%.0f" .St.Cap}}. В одиночку опыт не банит.</p>
+{{else}}<p class="banner">Все детекторы в тени: опыт считает «добавил бы», в счёт и баны это не идёт.</p>{{end}}
+<div class="kpis">
+{{with .St.Metrics}}
+  <div class="tile"><span class="k">Подтверждённость, 14 дней</span><span class="v">{{if .Raised}}{{printf "%.0f" (mul100 .Precision)}}%{{else}}—{{end}}</span><span class="d">{{.Confirmed}} из {{.Raised}} поднятых · для совета нужно 95%</span></div>
+  <div class="tile"><span class="k">Узнал раньше правил</span><span class="v">{{.Early}}</span><span class="d">охват банов {{printf "%.0f" (mul100 .Coverage)}}%</span></div>
+  <div class="tile"><span class="k">Ложные на своих</span><span class="v">{{.FalseSafe}}</span><span class="d">на стаже {{.FalseTenure}}</span></div>
+{{end}}
+  <div class="tile"><span class="k">Модель</span><span class="v">{{.St.Model}}</span><span class="d">{{if not .St.ModelAt.IsZero}}от {{date .St.ModelAt}} · {{end}}сон в {{hm .St.NextSleep}}</span></div>
+</div>
+
+<h2>Детекторы</h2>
+<div class="card list">
+{{range .Dets}}<div class="li"><span class="k">{{.Name}}</span><span class="chip {{.Class}}">{{.ModeText}}</span><span class="mute grow">{{.What}}</span></div>{{end}}
+</div>
+<p class="mute small">Режим меняется в конфиге: <code>[learn.detectors]</code>, off · shadow · advise · active. Совет — до половины потолка детектора, бой — полный.</p>
+
+<h2>Осада</h2>
+<div class="card list">
+{{with .Siege}}<div class="li">
+  <span class="k">Сейчас</span>
+  <span class="chip {{if .On}}c-ban{{else}}c-ok{{end}}">{{if .On}}осада{{else}}норма{{end}}</span>
+  <span class="grow">{{.Now}} атакующих адресов в этом часе · норма часа {{printf "%.1f" .Norm}}{{if .On}} · пик {{.Peak}}, до {{hm .Until}}{{end}}</span>
+  <span class="mute">{{if not .Ready}}история {{.Hours}} из 72 ч{{end}}</span>
+</div>{{end}}
+</div>
+
+{{if .Intel}}<h2>Общий опыт серверов</h2>
+<div class="card list">
+{{range .Intel}}<div class="li"><span class="k">{{.K}}</span><span class="grow">{{.V}}</span></div>{{end}}
+</div>{{end}}
+
+<h2>Предложения правил · {{len .Props}}</h2>
+<div class="card list">
+{{$csrf := .CSRF}}
+{{range .Props}}<div class="li">
+  <code>{{rulename .Rule}}</code>
+  <span class="chip c-w">+{{printf "%.0f" .Pts}}</span>
+  <span class="mute grow">{{.Text}}{{if gt (len .Paths) 1}} · путей {{len .Paths}}{{end}}</span>
+  <form method="post"><input type="hidden" name="csrf" value="{{$csrf}}"><input type="hidden" name="rule" value="{{.Rule}}">
+    <button class="btn sm" name="do" value="accept">Принять</button> <button class="btn sm" name="do" value="reject">Отклонить</button></form>
+</div>{{else}}<p class="mute">Предложений нет: всё, что опыт уверенно считает сканерским, правила уже ловят.</p>{{end}}
+</div>
+{{with .Rules}}<div class="card list">
+{{range .}}<div class="li"><code>{{rulename .Path}}</code><span class="chip {{if eq .State "accept"}}c-ok{{else}}c-h{{end}}">{{if eq .State "accept"}}в правилах{{else}}отклонено{{end}}</span><span class="mute grow">{{date .At}} · {{.Who}}</span>
+  <form method="post"><input type="hidden" name="csrf" value="{{$csrf}}"><input type="hidden" name="rule" value="{{.Path}}"><button class="btn sm" name="do" value="forget">{{if eq .State "accept"}}Убрать{{else}}Вернуть{{end}}</button></form></div>{{end}}
+</div>{{end}}
+
+<h2>Кампании · {{len .Camps}}</h2>
+<div class="card list">
+{{range .Camps}}<div class="li">
+  <b>К-{{.ID}}</b>
+  <span class="chip {{if eq .Verdict "good"}}c-ok{{else if .Blind}}c-w{{else if gt .P 0.0}}c-ban{{else}}c-h{{end}}">{{if eq .Verdict "good"}}свои{{else if eq .Verdict "bad"}}сканеры{{else if .Blind}}без меток{{else}}+{{printf "%.0f" .P}}{{end}}</span>
+  <span class="grow">{{printf "%.0f" .Size}} адресов, {{.Nets}} сетей, плохих {{printf "%.0f" .Bad}}, ответов 4xx {{printf "%.0f" (mul100 .Miss)}}% · {{date .First}} — {{date .Last}}<br><span class="mute small">{{join .Paths}}</span></span>
+  <form method="post"><input type="hidden" name="csrf" value="{{$csrf}}"><input type="hidden" name="camp" value="{{.ID}}">
+    {{if ne .Verdict "bad"}}<button class="btn sm" name="do" value="camp_bad">Это сканеры</button>{{end}}
+    {{if ne .Verdict "good"}}<button class="btn sm" name="do" value="camp_good">Это свои</button>{{end}}
+    {{if .Verdict}}<button class="btn sm" name="do" value="camp_clear">Сбросить</button>{{end}}</form>
+</div>{{else}}<p class="mute">Кампаний пока нет: они ищутся ночью среди гостей суток.</p>{{end}}
+</div>
+
+<h2>Сильнейшие признаки</h2>
+<div class="card list">
+{{range .Top}}<div class="li"><span class="chip c-h">+{{printf "%.0f" .P}}</span><span class="grow">{{.Text}}</span></div>{{else}}<p class="mute">Модели ещё нет: первая появится после ночного пересчёта.</p>{{end}}
+</div>
+{{end}}
+{{end}}

@@ -53,7 +53,7 @@ func TestReplay(t *testing.T) {
 	cfg := config.Default()
 	cfg.DataDir = dir
 	cfg.Learn.MaxStep = 100
-	r, err := Replay(cfg, st, start.Add(-time.Hour), start.Add(72*time.Hour))
+	r, err := Replay(cfg, st, start.Add(-time.Hour), start.Add(72*time.Hour), true)
 	if err != nil {
 		t.Fatal(err)
 	}

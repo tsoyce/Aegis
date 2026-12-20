@@ -27,21 +27,30 @@ import (
 	"github.com/tsoyce/aegis/internal/store"
 )
 
-// Детекторы v0.5.
+// Детекторы v0.5 и v0.7 «Схемы» (кампании, осада). Ритм из проекта
+// отложен: замер 20.12 на живом сервере — у ровного ритма 54% плохих, у
+// рваного 33%, признак почти не разделяет гостей.
 const (
 	DetPaths    = "paths"
 	DetNets     = "nets"
 	DetClient   = "client"
 	DetRecidive = "recidive"
+	DetCampaign = "campaign"
+	DetSiege    = "siege"
 )
 
 // Detectors — порядок показа.
-var Detectors = []string{DetPaths, DetNets, DetClient, DetRecidive}
+var Detectors = []string{DetPaths, DetNets, DetClient, DetRecidive, DetCampaign, DetSiege}
 
-// Режимы детектора. В v0.5 — только выкл и тень; совет и бой — v0.7.
+// Режимы детектора: выкл → тень → совет → бой (docs/LEARNING.md).
+// v0.7: совет — вклад детектора не больше половины его потолка, а всего
+// слоя в совете — не больше половины Cap; бой — полный потолок. Опыт всё
+// равно не банит в одиночку: Cap ниже порога «ограничить».
 const (
 	ModeOff    = "off"
 	ModeShadow = "shadow"
+	ModeAdvise = "advise"
+	ModeActive = "active"
 )
 
 // RaiseAt — с этой добавки адрес считается «поднятым» (теневой журнал, метрики).
@@ -49,7 +58,8 @@ const RaiseAt = 10
 
 // Пределы: потолки баллов детектора и одного признака, период остывания.
 var (
-	detCap   = map[string]float64{DetPaths: 20, DetNets: 15, DetClient: 10, DetRecidive: 15}
+	detCap = map[string]float64{DetPaths: 20, DetNets: 15, DetClient: 10, DetRecidive: 15,
+		DetCampaign: 25, DetSiege: 0}
 	keyCap   = map[string]float64{kPath: 15, kNet: 12, kASN: 10, kClient: 10}
 	halfLife = map[string]time.Duration{kPath: 30 * 24 * time.Hour, kNet: 14 * 24 * time.Hour,
 		kASN: 14 * 24 * time.Hour, kClient: 30 * 24 * time.Hour}
@@ -74,11 +84,21 @@ type Config struct {
 	MaxStep   float64           `toml:"max_step"` // насколько признак меняется за ночь
 	MaxIPs    int               `toml:"max_ips"`  // адресов в памяти слоя
 	Detectors map[string]string `toml:"detectors"`
+	// SharedASNs — v0.7: общие сети (CDN, облака-прокси, частные релеи), где
+	// рядом живут и боты, и обычные гости: ASN целиком баллов не получает,
+	// работают /24 и пути. Замер 20.12: AS13335 набрал +5 за 38 плохих из 40.
+	SharedASNs []uint `toml:"shared_asns"`
 }
+
+// DefaultSharedASNs — Cloudflare, Google, Amazon, Microsoft, Akamai, Fastly,
+// Apple Private Relay, Meta.
+var DefaultSharedASNs = []uint{13335, 15169, 396982, 16509, 14618, 8075, 20940, 16625, 54113, 714, 36183, 32934}
 
 func DefaultConfig() Config {
 	return Config{Cap: 35, SleepAt: "04:00", NMin: 5, MaxStep: 5, MaxIPs: 50_000,
-		Detectors: map[string]string{DetPaths: ModeShadow, DetNets: ModeShadow, DetClient: ModeShadow, DetRecidive: ModeShadow}}
+		Detectors: map[string]string{DetPaths: ModeShadow, DetNets: ModeShadow, DetClient: ModeShadow, DetRecidive: ModeShadow,
+			DetCampaign: ModeShadow, DetSiege: ModeShadow},
+		SharedASNs: DefaultSharedASNs}
 }
 
 // Validate; limit — порог «ограничить»: опыт должен быть ниже него на 5.
@@ -93,11 +113,14 @@ func (c Config) Validate(limit float64) error {
 		return fmt.Errorf("learn: n_min ≥ 1, max_step > 0, max_ips ≥ 100")
 	}
 	for d, m := range c.Detectors {
-		if detCap[d] == 0 {
-			return fmt.Errorf("learn.detectors: неизвестный детектор %q (есть paths, nets, client, recidive)", d)
+		if _, ok := detCap[d]; !ok {
+			return fmt.Errorf("learn.detectors: неизвестный детектор %q (есть %s)", d, strings.Join(Detectors, ", "))
 		}
-		if m != ModeOff && m != ModeShadow {
-			return fmt.Errorf("learn.detectors.%s: %q — в v0.5 только off или shadow", d, m)
+		switch {
+		case d == DetSiege && m != ModeOff && m != ModeShadow && m != ModeActive:
+			return fmt.Errorf("learn.detectors.siege: %q — нужно off, shadow или active", m)
+		case m != ModeOff && m != ModeShadow && m != ModeAdvise && m != ModeActive:
+			return fmt.Errorf("learn.detectors.%s: %q — нужно off, shadow, advise или active", d, m)
 		}
 	}
 	return nil
@@ -132,6 +155,13 @@ type Model struct {
 	Version int              `json:"version"`
 	At      time.Time        `json:"at"`
 	Points  map[string]Point `json:"points"`
+	// v0.7: кампании — группы адресов с одним набором путей.
+	Campaigns []Campaign `json:"campaigns,omitempty"`
+	NextCamp  int        `json:"next_campaign,omitempty"`
+	// Frozen — v0.7: страж качества остановил совет и бой (тень идёт).
+	Frozen string `json:"frozen,omitempty"`
+
+	campIdx map[string][]int // путь → индексы кампаний; строится по снимку
 }
 
 type feature struct {
@@ -150,10 +180,12 @@ type visitor struct {
 	hits    int
 	raised  int64 // день, когда записан в теневой журнал
 	extra   float64
+	live    float64 // v0.7: часть добавки, которая идёт в счёт (совет и бой)
+	miss    []bool  // v0.7: paths[i] ответил 4xx — для кампаний без меток
 }
 
 func (v *visitor) keys() []string {
-	out := make([]string, 0, len(v.paths)+3)
+	out := make([]string, 0, len(v.paths)+4)
 	out = append(out, v.paths...)
 	for _, k := range []string{v.net, v.asn, v.client} {
 		if k != "" {
@@ -169,14 +201,17 @@ type Reason struct {
 	Key    string  `json:"key"`
 	Text   string  `json:"text"`
 	Points float64 `json:"points"`
+	Mode   string  `json:"mode"` // режим детектора: shadow — только «добавил бы»
 }
 
 // Assessment — что опыт думает об адресе.
 type Assessment struct {
-	Extra   float64  `json:"extra"` // добавил бы к счёту (с потолками)
+	Extra   float64  `json:"extra"` // добавил бы к счёту (с потолками), все режимы
+	Live    float64  `json:"live"`  // v0.7: из них идёт в счёт (совет и бой)
 	Reasons []Reason `json:"reasons"`
 	Safe    string   `json:"safe,omitempty"` // неприкасаемый и почему
-	Mode    string   `json:"mode"`           // shadow — в счёт не идёт
+	Mode    string   `json:"mode"`           // shadow — в счёт не идёт ничего; live — что-то идёт
+	Frozen  string   `json:"frozen,omitempty"`
 	Model   int      `json:"model"`
 }
 
@@ -209,12 +244,18 @@ type Learner struct {
 	lastSleep time.Time
 	pruned    time.Time
 	sleeping  bool
+	siege     siege
+	intelQ    []Sighting              // v0.7: свои свежие улики для моста
+	sighted   map[netip.Addr]Sighting // v0.7: улики других серверов
+	// OnSiege — v0.7: осада началась (on) или кончилась; для Telegram и журнала.
+	OnSiege func(on bool, k int, norm float64, active bool)
 }
 
 func New(cfg Config) *Learner {
 	return &Learner{Cfg: cfg, ips: map[netip.Addr]*visitor{}, feats: map[string]*feature{},
 		model: Model{Points: map[string]Point{}}, labeled: map[string]int64{},
-		safe: map[netip.Addr]string{}, bans: map[netip.Addr][]time.Time{}}
+		safe: map[netip.Addr]string{}, bans: map[netip.Addr][]time.Time{},
+		siege: siege{hist: map[int64]int{}, cur: map[netip.Addr]struct{}{}}, sighted: map[netip.Addr]Sighting{}}
 }
 
 func day(t time.Time) int64 { return t.Unix() / 86400 }
@@ -291,6 +332,7 @@ func (l *Learner) Observe(ev event.Event, own bool, rule float64) float64 {
 			}
 			if !dup {
 				v.paths = append(v.paths, k)
+				v.miss = append(v.miss, ev.Status >= 400 && ev.Status < 500)
 			}
 		}
 		if v.client == "" {
@@ -300,8 +342,8 @@ func (l *Learner) Observe(ev event.Event, own bool, rule float64) float64 {
 	if own {
 		l.label(ev.IP, false, 1, "own", ev.Time)
 	}
-	ex, rs := l.eval(v, ev.IP, ev.Time)
-	v.extra = ex
+	ex, live, rs := l.eval(v, ev.IP, ev.Time)
+	v.extra, v.live = ex, live
 	if d := day(ev.Time); ex >= RaiseAt && v.raised != d {
 		v.raised = d
 		sh := store.LearnShadow{At: ev.Time, IP: ev.IP.String(), Extra: int(ex + 0.5), Rule: int(rule + 0.5), Hits: v.hits, Reasons: short(rs)}
@@ -339,10 +381,25 @@ func (l *Learner) isSafe(ip netip.Addr) string {
 var safeText = map[string]string{"own": "свой адрес", "ssh_key": "входил по ключу SSH",
 	"bot_ok": "подтверждённый поисковик", "unban": "бан снимали руками", "allow": "в белом списке"}
 
-// eval — баллы опыта по замороженному снимку. Без блокировки: зовущий держит mu.
-func (l *Learner) eval(v *visitor, ip netip.Addr, now time.Time) (float64, []Reason) {
+// Live — v0.7: сколько опыт добавляет к счёту адреса по последнему событию
+// (только детекторы в совете и бою; тень — 0).
+func (l *Learner) Live(ip netip.Addr) float64 {
+	if !l.Cfg.Enabled {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if v := l.ips[ip]; v != nil {
+		return v.live
+	}
+	return 0
+}
+
+// eval — баллы опыта по замороженному снимку: всего (все режимы, кроме выкл)
+// и вживую (совет и бой). Без блокировки: зовущий держит mu.
+func (l *Learner) eval(v *visitor, ip netip.Addr, now time.Time) (float64, float64, []Reason) {
 	if l.isSafe(ip) != "" {
-		return 0, nil
+		return 0, 0, nil
 	}
 	sum := map[string]float64{}
 	var rs []Reason
@@ -357,7 +414,17 @@ func (l *Learner) eval(v *visitor, ip netip.Addr, now time.Time) (float64, []Rea
 		}
 		rs = append(rs, Reason{Det: d, Key: k, Text: text(k, pt), Points: pt.P})
 	}
+	if l.Cfg.Mode(DetCampaign) != ModeOff {
+		if c, n := l.model.match(v.paths); c != nil {
+			rs = append(rs, Reason{Det: DetCampaign, Key: kCamp + strconv.Itoa(c.ID), Points: c.P,
+				Text: fmt.Sprintf("похож на кампанию К-%d: %d путей из её набора, %d адресов, %d сетей", c.ID, n, int(c.Size+0.5), c.Nets)})
+		}
+	}
 	if l.Cfg.Mode(DetRecidive) != ModeOff {
+		if s, ok := l.sighted[ip]; ok && now.Sub(s.At) <= sightedFor && !s.At.After(now.Add(5*time.Minute)) {
+			rs = append(rs, Reason{Det: DetRecidive, Key: "peer:" + s.Server, Points: sightedPts,
+				Text: fmt.Sprintf("замечен на сервере %s: %s, %s назад", s.Server, sourceText(s.Source), ago(now.Sub(s.At)))})
+		}
 		if n := l.pastBans(ip, now); n > 0 {
 			p := 8.0
 			if n == 2 {
@@ -373,6 +440,8 @@ func (l *Learner) eval(v *visitor, ip netip.Addr, now time.Time) (float64, []Rea
 	sort.SliceStable(rs, func(i, j int) bool { return rs[i].Points > rs[j].Points })
 	var out []Reason
 	netTaken := false
+	var adv, act float64
+	liveSum := map[string]float64{}
 	for _, r := range rs {
 		if r.Det == DetNets {
 			if netTaken {
@@ -388,13 +457,28 @@ func (l *Learner) eval(v *visitor, ip netip.Addr, now time.Time) (float64, []Rea
 			r.Points = room
 		}
 		sum[r.Det] += r.Points
+		r.Mode = l.Cfg.Mode(r.Det)
+		if l.model.Frozen == "" {
+			switch r.Mode {
+			case ModeActive:
+				act += r.Points
+			case ModeAdvise:
+				// Совет: детектор отдаёт в счёт не больше половины своего потолка.
+				if x := math.Min(r.Points, detCap[r.Det]/2-liveSum[r.Det]); x > 0 {
+					liveSum[r.Det] += x
+					adv += x
+				}
+			}
+		}
 		out = append(out, r)
 	}
 	var total float64
 	for _, s := range sum {
 		total += s
 	}
-	return math.Min(total, l.Cfg.Cap), out
+	total = math.Min(total, l.Cfg.Cap)
+	live := math.Min(act+math.Min(adv, l.Cfg.Cap/2), l.Cfg.Cap)
+	return total, math.Min(live, total), out
 }
 
 func (l *Learner) pastBans(ip netip.Addr, now time.Time) int {
@@ -458,6 +542,10 @@ func (l *Learner) label(ip netip.Addr, bad bool, w float64, source string, now t
 	if !bad && w >= 0.8 {
 		l.safe[ip] = source
 	}
+	// v0.7: жёсткие и ручные улики уходят по мосту на другие серверы.
+	if bad && (strings.HasPrefix(source, "rule:") || source == "manual") && len(l.intelQ) < maxIntelQ {
+		l.intelQ = append(l.intelQ, Sighting{IP: ip.String(), Source: source, At: now})
+	}
 	lb := store.LearnLabel{At: now, IP: ip.String(), Bad: bad, Weight: w, Source: source}
 	if v := l.ips[ip]; v != nil {
 		lb.Hits = v.hits
@@ -473,11 +561,14 @@ func (l *Learner) label(ip netip.Addr, bad bool, w float64, source string, now t
 // Flush пишет накопленные метки и теневые записи в хранилище.
 func (l *Learner) Flush() error {
 	l.mu.Lock()
-	ls, sh := l.outL, l.outS
-	l.outL, l.outS = nil, nil
+	ls, sh, hs := l.outL, l.outS, l.siege.outH
+	l.outL, l.outS, l.siege.outH = nil, nil, nil
 	l.mu.Unlock()
 	if l.Store == nil {
 		return nil
+	}
+	if err := l.Store.LearnWriteHours(hs); err != nil {
+		return err
 	}
 	return l.Store.LearnWrite(ls, sh)
 }
@@ -491,7 +582,7 @@ func (l *Learner) Explain(ip netip.Addr, now time.Time) Assessment {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	a.Model = l.model.Version
+	a.Model, a.Frozen = l.model.Version, l.model.Frozen
 	if a.Safe = l.isSafe(ip); a.Safe != "" {
 		if t := safeText[a.Safe]; t != "" {
 			a.Safe = t
@@ -509,6 +600,9 @@ func (l *Learner) Explain(ip netip.Addr, now time.Time) Assessment {
 		}
 		v = tmp
 	}
-	a.Extra, a.Reasons = l.eval(v, ip, now)
+	a.Extra, a.Live, a.Reasons = l.eval(v, ip, now)
+	if a.Live > 0 {
+		a.Mode = "live"
+	}
 	return a
 }

@@ -87,6 +87,9 @@ type Snapshot struct {
 	// v0.6.2 «Пульт»: какие команды сервер принимает и итоги выполненных.
 	Control []string `json:"control,omitempty"`
 	Acks    []Ack    `json:"acks,omitempty"`
+
+	// v0.7 «Общий опыт»: свежие улики этого сервера (intel.go).
+	Intel []Intel `json:"intel,omitempty"`
 }
 
 type Sensor struct {
@@ -198,6 +201,14 @@ type Sender struct {
 	done     doneLog
 	again    bool
 
+	// v0.7 «Общий опыт»: TakeIntel — свежие улики этого сервера для снимка;
+	// IntelBack — вернуть их в очередь, если снимок не дошёл; OnIntel —
+	// улики других серверов из подписанного ответа основной панели.
+	TakeIntel func() []Intel
+	IntelBack func([]Intel)
+	OnIntel   func([]Intel)
+	intelIn   int
+
 	mu      sync.Mutex
 	lastOK  time.Time
 	lastErr string
@@ -210,6 +221,9 @@ func (s *Sender) Push(ctx context.Context) error {
 	snap.At = time.Now().UTC()
 	snap.Control = s.ControlKinds()
 	snap.Acks = s.takeAcks()
+	if s.TakeIntel != nil {
+		snap.Intel = s.TakeIntel()
+	}
 	body, err := json.Marshal(snap)
 	if err != nil {
 		return err
@@ -230,6 +244,8 @@ func (s *Sender) Push(ctx context.Context) error {
 	resp, err := c.Do(req)
 	var reply struct {
 		Commands []Command `json:"commands"`
+		Intel    []Intel   `json:"intel"`
+		IntelSig string    `json:"intel_sig"`
 	}
 	if err == nil {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, MaxBody))
@@ -251,6 +267,21 @@ func (s *Sender) Push(ctx context.Context) error {
 			s.again = true
 			s.mu.Unlock()
 		}
+		// Улики принимаются только с верной подписью: подменить их по пути
+		// или подсунуть старый ответ к новому снимку нельзя.
+		if len(reply.Intel) > 0 && s.OnIntel != nil {
+			if VerifyIntel(s.Secret, s.Name, ts, reply.Intel, reply.IntelSig) {
+				in := CleanIntel(reply.Intel, time.Now())
+				s.OnIntel(in)
+				s.mu.Lock()
+				s.intelIn += len(in)
+				s.mu.Unlock()
+			} else {
+				log.Printf("мост: улики в ответе с неверной подписью — отброшены")
+			}
+		}
+	} else if len(snap.Intel) > 0 && s.IntelBack != nil {
+		s.IntelBack(snap.Intel)
 	}
 	s.mu.Lock()
 	if err == nil {
@@ -303,6 +334,13 @@ func (s *Sender) Run(ctx context.Context) {
 		case <-wait:
 		}
 	}
+}
+
+// IntelIn — сколько улик других серверов принято с запуска.
+func (s *Sender) IntelIn() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.intelIn
 }
 
 // State — для экрана «Здоровье» отправителя.

@@ -55,7 +55,8 @@ const usage = `aegis — страж сервера
   aegis weekly              недельный отчёт (тот, что уходит в Telegram)
   aegis learn status        опыт: детекторы, модель, метрики за 14 дней
   aegis learn explain IP    что опыт думает об адресе и почему
-  aegis learn replay [-since 336h] повтор на истории из базы: метрики без агента
+  aegis learn replay [-since 336h] [-accept] повтор на истории: метрики без агента;
+                            -accept — ещё и как если бы приняли все предложения правил
   aegis learn sleep         ночной пересчёт сейчас
   aegis check               проверить конфиг
   aegis geo-update          скачать базы стран и сетей (DB-IP Lite)
@@ -82,6 +83,7 @@ func main() {
 	dur := fs.Duration("for", 0, "срок бана (по умолчанию — по лестнице)")
 	purge := fs.Bool("purge", false, "удалить и настройки, и данные")
 	note := fs.String("note", "", "заметка")
+	whatIf := fs.Bool("accept", false, "learn replay: ещё раз, будто приняты все предложения правил")
 	// Флаги можно ставить и после аргумента: aegis ban 192.0.2.1 -for 1h
 	var pos []string
 	for len(args) > 0 {
@@ -136,7 +138,7 @@ func main() {
 	case "weekly":
 		weekly()
 	case "learn":
-		learnCmd(load, pos, fs)
+		learnCmd(load, pos, fs, *whatIf)
 	case "panel":
 		// v0.4: замок панели с сервера — на случай, если доверенных мест под рукой нет.
 		switch {
@@ -209,7 +211,7 @@ func main() {
 }
 
 // learnCmd — v0.5: команды слоя «Опыт».
-func learnCmd(load func() config.Config, pos []string, fs *flag.FlagSet) {
+func learnCmd(load func() config.Config, pos []string, fs *flag.FlagSet, whatIf bool) {
 	sub := "status"
 	if len(pos) > 0 {
 		sub = pos[0]
@@ -239,14 +241,14 @@ func learnCmd(load func() config.Config, pos []string, fs *flag.FlagSet) {
 		defer st.Close()
 		now := time.Now()
 		start := time.Now()
-		r, err := engine.Replay(c, st, now.Add(-since), now)
+		r, err := engine.Replay(c, st, now.Add(-since), now, whatIf)
 		if err != nil {
 			log.Fatalf("повтор: %v", err)
 		}
 		r.Print(os.Stdout)
 		fmt.Printf("\nЗаняло %s. Ничего не записано, фаервол не тронут.\n", time.Since(start).Round(time.Second))
 	default:
-		log.Fatal("aegis learn status|explain IP|replay [-since 336h]|sleep")
+		log.Fatal("aegis learn status|explain IP|replay [-since 336h] [-accept]|sleep")
 	}
 }
 

@@ -6,6 +6,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,7 @@ import (
 	"github.com/tsoyce/aegis/internal/bridge"
 	"github.com/tsoyce/aegis/internal/event"
 	"github.com/tsoyce/aegis/internal/fail2ban"
+	"github.com/tsoyce/aegis/internal/learn"
 	"github.com/tsoyce/aegis/internal/store"
 )
 
@@ -140,7 +142,11 @@ func (s *Server) apiBridge(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case err == nil:
 		// v0.6.2 «Пульт»: в ответе — команды, которые ждут этот сервер.
-		writeJSON(w, 202, map[string]any{"ok": true, "commands": s.Bridge.Pending(name)})
+		reply := map[string]any{"ok": true, "commands": s.Bridge.Pending(name)}
+		if s.Relay != nil {
+			s.exchangeIntel(name, body, reply)
+		}
+		writeJSON(w, 202, reply)
 	case errors.Is(err, bridge.ErrUnknown):
 		log.Printf("мост: отклонён снимок %q с %s: подпись", name, viewer(r))
 		writeJSON(w, 401, map[string]string{"error": err.Error()})
@@ -434,4 +440,53 @@ func allowParse(v string) (netip.Prefix, error) {
 		return p, fmt.Errorf("в белый список — не шире /16 (IPv6 — /32)")
 	}
 	return p.Masked(), nil
+}
+
+// exchangeIntel — v0.7 «Общий опыт»: улики сервера name (снимок уже
+// проверен подписью) — в опыт этого сервера и в раздачу; в ответ — свежие
+// улики остальных и свои, подписанные секретом name.
+func (s *Server) exchangeIntel(name string, body []byte, reply map[string]any) {
+	now := time.Now()
+	var snap bridge.Snapshot
+	if json.Unmarshal(body, &snap) == nil {
+		in := bridge.CleanIntel(snap.Intel, now)
+		s.Relay.Add(name, in)
+		xs := fromIntel(in)
+		for i := range xs {
+			xs[i].Server = name
+		}
+		s.E.Learn.Sighted(xs)
+	}
+	self := s.E.Cfg.BridgeName()
+	if own := toIntel(s.E.Learn.TakeIntel(1000)); len(own) > 0 {
+		s.Relay.Add(self, own)
+	}
+	out := s.Relay.For(name, now)
+	if len(out) == 0 {
+		return
+	}
+	var secret string
+	for _, p := range s.E.Cfg.Bridge.Peers {
+		if p.Name == name {
+			secret = p.Secret
+		}
+	}
+	reply["intel"] = out
+	reply["intel_sig"] = bridge.SignIntel(secret, name, snap.At.Unix(), out)
+}
+
+func toIntel(xs []learn.Sighting) []bridge.Intel {
+	out := make([]bridge.Intel, 0, len(xs))
+	for _, x := range xs {
+		out = append(out, bridge.Intel{IP: x.IP, Source: x.Source, At: x.At, Server: x.Server})
+	}
+	return out
+}
+
+func fromIntel(xs []bridge.Intel) []learn.Sighting {
+	out := make([]learn.Sighting, 0, len(xs))
+	for _, x := range xs {
+		out = append(out, learn.Sighting{IP: x.IP, Source: x.Source, At: x.At, Server: x.Server})
+	}
+	return out
 }
