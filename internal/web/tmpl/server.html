@@ -3,13 +3,13 @@
 <a class="crumb" href="/servers">← Серверы</a>
 <header class="ph"><div><h1>{{$c.Title}}{{if $c.Label}} <span class="mute small">{{$c.Name}}</span>{{end}}</h1>{{with $c.Snap}}<p class="sub">{{.Host}} · Aegis {{.Version}} · работает с {{date .Started}}</p>{{end}}</div>{{with $c.Snap}}<span class="pill {{if eq .Mode "enforce"}}ok{{else if eq .Mode "paused"}}bad{{else}}warn{{end}}">{{template "i" "shield"}}{{if eq .Mode "enforce"}}Защита включена{{else if eq .Mode "paused"}}Пауза{{else}}Наблюдение{{end}}</span>{{end}}</header>
 {{with .Msg}}<p class="banner ok">{{template "i" "check"}}<span>{{.}}</span></p>{{end}}
-{{if $c.Self}}<p class="banner ok"><span>Это сервер, на котором открыта панель. Управление — в разделах <a href="/mode">Режим</a>, <a href="/bans">Баны</a>, <a href="/allow">Белый список</a>, здоровье — во вкладке <a href="/health">Здоровье</a>.</span></p>{{else if not $c.Snap}}<p class="banner"><span>Снимков с этого сервера ещё не было. Проверь <code>[bridge]</code> на нём и <code>journalctl -u aegis</code>.</span></p>{{else if $c.Stale}}<p class="banner bad"><span>Нет связи: последний снимок пришёл {{date $c.Seen}}. Команды дойдут, когда сервер вернётся (если не пройдёт 15 минут).</span></p>{{else}}<p class="banner ok"><span>На связи: снимок {{ago $c.Seen}}{{with $c.From}} с {{.}}{{end}}.</span></p>{{end}}
+{{if $c.Self}}<p class="banner ok"><span>Это сервер, на котором открыта панель. Управление — в разделах <a href="/mode">Режим</a>, <a href="/bans">Баны</a>, <a href="/allow">Белый список</a>, здоровье — во вкладке <a href="/health">Здоровье</a>.</span></p>{{else if not $c.Snap}}<p class="banner"><span>Снимков с этого сервера ещё не было. Проверь <code>[bridge]</code> на нём и <code>journalctl -u aegis</code>.</span></p>{{else if $c.Stale}}<p class="banner bad"><span>Нет связи: последние данные пришли {{date $c.Seen}}. Команды дойдут, когда сервер вернётся (если не пройдёт 15 минут).</span></p>{{else}}<p class="banner ok"><span>На связи: данные пришли {{ago $c.Seen}}{{with $c.From}} с {{.}}{{end}}.</span></p>{{end}}
 
 
 
 {{with $c.Snap}}
 <section class="grid" style="--min:160px">
-  <div class="card stat"><b>{{num .SSHFail24h}}</b><span>SSH мимо за сутки, с {{num .SSHFailIPs24h}} адресов, ещё {{num .SSHInvalid24h}} чужих имён</span></div>
+  <div class="card stat"><b>{{num .SSHFail24h}}</b><span>ошибок входа SSH за сутки с {{num .SSHFailIPs24h}} адресов, ещё {{num .SSHInvalid24h}} с несуществующими именами</span></div>
   <div class="card stat"><b>{{num .ActiveBans}}</b><span>{{if .Enforcing}}в бане{{else}}был бы бан{{end}}, применено {{.AppliedBans}}</span></div>
   <div class="card stat"><b>{{num .Web24h}}</b><span>запросов к сайтам, адресов в памяти {{num .Tracked}}</span></div>
   <div class="card stat"><b>{{load .Load1}}</b><span>нагрузка; память {{mib .MemAvail}} из {{mib .MemTotal}} МБ свободно, диск {{gib .DiskFree}} из {{gib .DiskTotal}} ГБ</span></div>
@@ -18,12 +18,12 @@
 <div class="grid" style="--min:360px">
 <div class="card"><h2>Агент</h2><div class="list">
   <div class="li"><b style="min-width:120px">Aegis</b><span class="v grow">{{.Version}} на {{.Host}}, работает с {{date .Started}}</span></div>
-  <div class="li"><b style="min-width:120px">Режим</b><span class="v grow">{{if eq .Mode "enforce"}}защита включена{{else if eq .Mode "paused"}}пауза после panic{{else}}защита отключена: только наблюдение{{end}}</span></div>
+  <div class="li"><b style="min-width:120px">Режим</b><span class="v grow">{{if eq .Mode "enforce"}}защита включена{{else if eq .Mode "paused"}}аварийная пауза{{else}}защита отключена: только наблюдение{{end}}</span></div>
   {{range .Sensors}}<div class="li"><b style="min-width:120px">Датчик {{.Name}}</b><span class="chip {{if .Bad}}c-ban{{else}}c-ok{{end}}">{{if .Bad}}проверить{{else}}норма{{end}}</span><span class="v grow">{{if .Last.IsZero}}событий ещё не было{{else}}последнее {{ago .Last}}{{end}}</span>{{if .Restarts}}<span class="mute small">перезапусков {{.Restarts}}{{with .Err}}: {{.}}{{end}}</span>{{end}}</div>{{end}}
 </div></div>
 {{with .Fail2ban}}
 <div class="card"><h2>fail2ban</h2><div class="list">
-{{if .Running}}{{range .Jails}}<div class="li"><b>{{.Name}}</b><span>в бане {{.Banned}}</span><span class="mute">сейчас ошибаются {{.Failed}}</span><span class="mute grow">всего банов {{.TotalBanned}}</span></div>{{else}}<p class="empty">Тюрем нет.</p>{{end}}{{else}}<p class="empty">{{.Err}}</p>{{end}}
+{{if .Running}}{{range .Jails}}<div class="li"><b>{{.Name}}</b><span>в бане {{.Banned}}</span><span class="mute">ошибок входа сейчас {{.Failed}}</span><span class="mute grow">всего банов {{.TotalBanned}}</span></div>{{else}}<p class="empty">Правил (jail) нет.</p>{{end}}{{else}}<p class="empty">{{.Err}}</p>{{end}}
 </div>
 <p class="note" style="margin-top:8px">Aegis только читает состояние fail2ban и ничего в нём не меняет.</p></div>
 {{end}}
@@ -47,7 +47,7 @@
 {{if $c.Control.mode}}
 <form method="post" action="/servers/{{$c.Name}}/cmd" class="form">
   <input type="hidden" name="csrf" value="{{$csrf}}">
-  <b>Защита:</b> {{if eq $c.Snap.Mode "enforce"}}включена{{else if eq $c.Snap.Mode "paused"}}пауза после panic{{else}}отключена, только наблюдение{{end}}
+  <b>Защита:</b> {{if eq $c.Snap.Mode "enforce"}}включена{{else if eq $c.Snap.Mode "paused"}}аварийная пауза{{else}}отключена, только наблюдение{{end}}
   {{if eq $c.Snap.Mode "enforce"}}<button class="btn sm" name="do" value="observe">Отключить защиту</button>
   {{else}}<label><input type="checkbox" name="confirm"> Понимаю: сервер начнёт банить</label><button class="btn sm" name="do" value="enforce"{{if not $.Trusted}} disabled title="Только с доверенного места"{{end}}>Включить защиту</button>{{end}}
 </form>
@@ -66,7 +66,7 @@
   <button class="btn sm"{{if not $.Trusted}} disabled title="Только с доверенного места"{{end}}>Добавить</button>
 </form>
 {{end}}
-<p class="mute small">Команда уходит, когда сервер пришлёт следующий снимок (раз в минуту), итог — в журнале ниже. Свою панель этого сервера можно открыть через SSH-туннель: <code>ssh -L 8791:127.0.0.1:8790 root@{{if $c.From}}{{$c.From}}{{else}}сервер{{end}}</code>, затем http://127.0.0.1:8791.</p>
+<p class="mute small">Команда уйдёт, когда сервер в следующий раз пришлёт данные (раз в минуту), итог — в журнале ниже. Свою панель этого сервера можно открыть через SSH-туннель: <code>ssh -L 8791:127.0.0.1:8790 root@{{if $c.From}}{{$c.From}}{{else}}сервер{{end}}</code>, затем http://127.0.0.1:8791.</p>
 </div>
 {{end}}
 

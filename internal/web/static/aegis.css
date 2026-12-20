@@ -49,6 +49,7 @@ kbd{font:12px/1 inherit;font-family:inherit;border:1px solid var(--line);border-
 .pill{display:inline-flex;align-items:center;gap:8px;min-height:36px;padding:0 12px;border-radius:99px;border:1px solid var(--line);background:var(--card);font-size:13px;font-weight:600}
 .pill.ok{color:var(--ok)}.pill.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 40%,var(--line))}.pill.bad{color:var(--acc);border-color:color-mix(in srgb,var(--acc) 40%,var(--line))}
 .pill svg.i{width:16px;height:16px}
+.ver{font:500 12px/1 ui-monospace,monospace;color:var(--mute);padding:4px;text-decoration:none}.ver:hover{color:var(--ink)}
 .ph{display:flex;flex-wrap:wrap;gap:12px 24px;align-items:flex-end;justify-content:space-between}
 .ph .sub{color:var(--mute);margin-top:4px}
 .crumb{font-size:14px;color:var(--mute);display:inline-flex;align-items:center;gap:4px;min-height:32px}
@@ -211,3 +212,4 @@ body.bare main{display:grid;place-items:center;min-height:100vh;max-width:none}
 .chartcard{display:flex;flex-direction:column}.chartcard .bars{flex:1;height:auto;min-height:140px}
 .top5 .bar i{background:color-mix(in srgb,var(--acc) 70%,transparent)}
 @media(max-width:700px){.side>a.brand{display:none}.stats{grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.stat b{font-size:24px}}
+@media(max-width:700px){main{position:relative}.top .ver{position:absolute;top:2px;right:16px;font-size:10px;padding:0}}

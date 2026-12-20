@@ -21,7 +21,7 @@
   <a href="/access" {{if eq $sec "panel"}}aria-current="page"{{end}}>{{template "i" "key"}}<span>Панель</span></a>
   <div class="side-foot">
     <span>{{.Here.IP}}</span>
-    <span>{{if .Here.OK}}{{.Here.Why}}{{else}}недоверенное место{{end}}</span>
+    <span>{{if .Here.OK}}{{.Here.Why}}{{else}}чужой адрес{{end}}</span>
     <form method="post" action="/logout"><button>{{template "i" "out"}}Выйти</button></form>
   </div>
 </nav>
@@ -36,10 +36,11 @@
   </form>
   <span class="sp"></span>
   <a href="/mode" class="pill {{if .Paused}}bad{{else if .Observe}}warn{{else}}ok{{end}}">{{template "i" "shield"}}{{if .Paused}}Пауза{{else if .Observe}}Защита отключена{{else}}Защита включена{{end}}</a>
-  <a href="/access" class="pill {{if not .OpenUntil.IsZero}}bad{{end}}">{{template "i" "lock"}}{{if .OpenUntil.IsZero}}Замок закрыт{{else}}Открыто до {{hm .OpenUntil}}{{end}}</a>
+  <a href="/access" class="pill {{if not .OpenUntil.IsZero}}bad{{end}}">{{template "i" "lock"}}{{if .OpenUntil.IsZero}}Вход закрыт{{else}}Вход открыт до {{hm .OpenUntil}}{{end}}</a>
+  <a href="/health" class="ver" title="Версия Aegis на этом сервере">v{{.Version}}</a>
 </div>
 {{with .Tabs}}<nav class="tabs" aria-label="Вкладки раздела">{{range .}}<a href="{{.Href}}"{{if .On}} aria-current="page"{{end}}>{{.Text}}</a>{{end}}</nav>{{end}}
-{{if .Paused}}<p class="banner bad">{{template "i" "alert"}}<span>Пауза после <code>aegis panic</code>: правила сняты, баны только записываются. Вернуть — <code>aegis resume</code> или «Снять паузу» в <a href="/mode">режиме</a>.</span></p>{{end}}
+{{if .Paused}}<p class="banner bad">{{template "i" "alert"}}<span>Аварийная пауза (<code>aegis panic</code>): правила сняты, баны только записываются. Вернуть защиту: <code>aegis resume</code> или кнопка «Снять паузу» на экране <a href="/mode">«Режим»</a>.</span></p>{{end}}
 {{end}}
 {{template "content" .}}
 </main>

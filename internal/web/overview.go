@@ -29,11 +29,11 @@ func incKind(b store.Ban) (key, title string) {
 	case b.By != "auto":
 		return "manual", "Ручные баны"
 	case strings.Contains(b.IP, "/"):
-		return "crowd", "Толпа из одной сети"
+		return "crowd", "Атака из одной сети"
 	case strings.HasPrefix(r, "неверный пароль root"):
-		return "ssh_root", "Перебор пароля root"
+		return "ssh_root", "Подбор пароля root"
 	case strings.HasPrefix(r, "неверный пароль"), strings.HasPrefix(r, "чужое имя"), strings.Contains(r, "SSH"):
-		return "ssh", "Перебор SSH"
+		return "ssh", "Подбор пароля SSH"
 	case strings.HasPrefix(r, "ищет уязвимости"):
 		return "scan", "Сканер уязвимостей"
 	case strings.HasPrefix(r, "слишком часто"):
@@ -43,7 +43,7 @@ func incKind(b store.Ban) (key, title string) {
 	case strings.HasPrefix(r, "назвался"):
 		return "fake", "Бот-самозванец"
 	case strings.HasPrefix(r, "сеть хостинга"):
-		return "dc", "Гости из сетей хостинга"
+		return "dc", "Посетители из сетей хостинга"
 	}
 	return "other", "Прочие баны"
 }
@@ -192,7 +192,7 @@ func (s *Server) attention(now time.Time) []attn {
 	var out []attn
 	// Пауза и наблюдение уже видны полосой над каждой страницей.
 	if u := s.OpenUntil(); !u.IsZero() {
-		out = append(out, attn{"warn", "Замок панели открыт до " + u.Local().Format("15:04"), "Панель видна всем, вход только через SSO.", "/access"})
+		out = append(out, attn{"warn", "Вход в панель открыт для всех до " + u.Local().Format("15:04"), "Страница входа видна всем, войти можно только через SSO.", "/access"})
 	}
 	if ls, _ := s.S.NewLogins(now.Add(-24 * time.Hour)); len(ls) > 0 {
 		var who []string

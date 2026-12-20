@@ -5,7 +5,7 @@
   {{if not .Enabled}}
   <p><b>Правила сохраняются, но в nginx пока не применяются.</b> Включается один раз на сервере: <code>aegis nginx-enable</code>. Выключить и убрать всё: <code>aegis nginx-off</code>.</p>
   {{else if not .Applied}}
-  <p>Применение включено. Правила ещё ни разу не применялись: сохрани их ниже.</p>
+  <p>Применение включено. Правила ещё ни разу не применялись: сохраните их ниже.</p>
   {{else if .Result.OK}}
   <p><span class="chip c-ok">в nginx</span> Применено {{date .Result.At}}. Действует на {{.Result.Covered}} из {{.Result.Sites}} сайтов{{if lt .Result.Covered .Result.Sites}}: у остальных в конфиге свой limit_req, он отменяет общие правила{{end}}.</p>
   {{else}}

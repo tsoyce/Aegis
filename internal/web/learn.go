@@ -20,17 +20,17 @@ type detRow struct {
 }
 
 var detNames = map[string][2]string{
-	learn.DetPaths:    {"Пути", "какие пути ищут плохие гости"},
+	learn.DetPaths:    {"Пути", "какие адреса страниц запрашивают атакующие"},
 	learn.DetNets:     {"Сети", "/24, /48 и ASN; общие сети (CDN, облака-прокси) по ASN не оцениваются"},
-	learn.DetClient:   {"Клиент", "семейство и версия программы гостя"},
-	learn.DetRecidive: {"Рецидив", "прошлые баны адреса и улики с других серверов"},
-	learn.DetCampaign: {"Кампании", "много адресов с одним набором путей"},
-	learn.DetSiege:    {"Осада", "всплеск атак выше нормы часа: вес «сеть хостинга» ×2"},
+	learn.DetClient:   {"Клиент", "программа посетителя и её версия"},
+	learn.DetRecidive: {"Рецидив", "прошлые баны адреса и сведения с других серверов"},
+	learn.DetCampaign: {"Кампании", "много адресов запрашивают одни и те же страницы"},
+	learn.DetSiege:    {"Волна атак", "атак за час заметно больше обычного: вес «сеть хостинга» ×2"},
 }
 
 var modeText = map[string][2]string{
-	learn.ModeOff: {"выкл", "c-h"}, learn.ModeShadow: {"тень", "c-w"},
-	learn.ModeAdvise: {"совет", "c-ai"}, learn.ModeActive: {"бой", "c-ban"},
+	learn.ModeOff: {"выключен", "c-h"}, learn.ModeShadow: {"наблюдает", "c-w"},
+	learn.ModeAdvise: {"вполсилы", "c-ai"}, learn.ModeActive: {"в полную силу", "c-ban"},
 }
 
 func (s *Server) learnPage(w http.ResponseWriter, r *http.Request) {
@@ -56,12 +56,12 @@ func (s *Server) learnPage(w http.ResponseWriter, r *http.Request) {
 	if s.Relay != nil {
 		got := s.Relay.Got()
 		for _, p := range s.E.Cfg.Bridge.Peers {
-			intel = append(intel, map[string]string{"K": p.Name, "V": fmt.Sprintf("прислал %d улик с запуска агента", got[p.Name])})
+			intel = append(intel, map[string]string{"K": p.Name, "V": fmt.Sprintf("прислал сведений с запуска агента: %d", got[p.Name])})
 		}
-		intel = append(intel, map[string]string{"K": s.E.Cfg.BridgeName(), "V": fmt.Sprintf("этот сервер отдал %d своих улик", got[s.E.Cfg.BridgeName()])})
+		intel = append(intel, map[string]string{"K": s.E.Cfg.BridgeName(), "V": fmt.Sprintf("этот сервер передал своих сведений: %d", got[s.E.Cfg.BridgeName()])})
 	}
 	if s.Sender != nil && s.Sender.OnIntel != nil {
-		intel = append(intel, map[string]string{"K": "от основной панели", "V": fmt.Sprintf("%d улик других серверов принято с запуска", s.Sender.IntelIn())})
+		intel = append(intel, map[string]string{"K": "от основной панели", "V": fmt.Sprintf("принято сведений других серверов с запуска: %d", s.Sender.IntelIn())})
 	}
 	data["Intel"] = intel
 	s.render(w, r, "learn", data)

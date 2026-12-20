@@ -670,7 +670,7 @@ func (s *Server) feed(w http.ResponseWriter, r *http.Request) {
 		next = ids[len(ids)-1]
 	}
 	sites, _ := s.S.Top("site", "source='web' AND site<>''", time.Now().Add(-24*time.Hour), 30)
-	s.render(w, r, "feed", map[string]any{"Title": "Кто приходил", "Rows": rows, "F": f, "Next": next, "Sites": sites,
+	s.render(w, r, "feed", map[string]any{"Title": "Лента", "Rows": rows, "F": f, "Next": next, "Sites": sites,
 		"Live": f.Before == 0, "Query": r.URL.RawQuery})
 }
 
@@ -886,7 +886,7 @@ func (s *Server) healthRows(now time.Time) []hrow {
 	if s.E.Enforcing() {
 		mode = "защита включена"
 	} else if s.E.Paused() {
-		mode = "пауза после panic"
+		mode = "аварийная пауза"
 	}
 	add("Фаервол", mode, fmt.Sprintf("действующих банов: %d; белый список: %d сетей", s.E.ActiveBans(), len(s.E.Allow.Prefixes())), s.E.Paused())
 
@@ -897,7 +897,7 @@ func (s *Server) healthRows(now time.Time) []hrow {
 			sso = "вход через " + cfg.SSO.Issuer
 		}
 	}
-	add("Вход в панель", sso, "", false)
+	add("SSO", sso, "", false)
 	tg := "выключен"
 	if s.E.Notify.Enabled() {
 		tg = "включён"
@@ -914,9 +914,9 @@ func (s *Server) healthRows(now time.Time) []hrow {
 		case e != "":
 			v, bad = "ошибка: "+e, true
 		case !ok.IsZero():
-			v, bad = "последний снимок принят "+ago(ok), now.Sub(ok) > 5*time.Minute
+			v, bad = "последняя отправка принята "+ago(ok), now.Sub(ok) > 5*time.Minute
 		}
-		add("Мост", v, "снимки сервера "+s.Sender.Name+" уходят на "+s.Sender.URL, bad)
+		add("Мост", v, "данные сервера "+s.Sender.Name+" уходят на "+s.Sender.URL, bad)
 	}
 	if s.Bridge.Enabled() {
 		var lost []string
@@ -1154,11 +1154,11 @@ func (s *Server) modeSet(w http.ResponseWriter, r *http.Request) {
 	case "enforce":
 		ip := viewer(r)
 		if own, _ := s.E.Allow.Allowed(ip); !own {
-			msg = "Твой адрес " + ip.String() + " не в белом списке — сначала добавь его"
+			msg = "Ваш адрес " + ip.String() + " не в белом списке, сначала добавьте его"
 			break
 		}
 		if r.FormValue("confirm") != "on" {
-			msg = "Поставь галочку подтверждения"
+			msg = "Отметьте подтверждение"
 			break
 		}
 		if err := s.E.SetMode("enforce"); err != nil {
@@ -1245,7 +1245,7 @@ func readIPBody(r *http.Request) (ipReq, netip.Addr, error) {
 func (s *Server) apiStatus(w http.ResponseWriter, r *http.Request) {
 	mode := s.E.Mode()
 	if s.E.Paused() {
-		mode += " (пауза после panic)"
+		mode += " (аварийная пауза)"
 	}
 	fails, ips := s.S.Count("ssh", "ssh_fail", time.Now().Add(-24*time.Hour))
 	writeJSON(w, 200, map[string]any{

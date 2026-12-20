@@ -1,9 +1,9 @@
 {{define "content"}}
-<header class="ph"><div><h1>Лента</h1><p class="sub">Все гости этого сервера: сайты, SSH и события сайтов. Новые появляются сверху сами.</p></div></header>
+<header class="ph"><div><h1>Лента</h1><p class="sub">Все посетители этого сервера: запросы к сайтам, SSH и события сайтов. Новые появляются сверху сами.</p></div></header>
 <form class="filters" method="get" action="/feed">
   <select name="src" aria-label="Источник"><option value="">Всё</option><option value="web" {{if eq .F.Source "web"}}selected{{end}}>Сайты</option><option value="ssh" {{if eq .F.Source "ssh"}}selected{{end}}>SSH</option><option value="app" {{if eq .F.Source "app"}}selected{{end}}>События сайтов</option></select>
   <select name="site" aria-label="Сайт"><option value="">Все сайты</option>{{$s := .F.Site}}{{range .Sites}}<option {{if eq (index . 0) $s}}selected{{end}}>{{index . 0}}</option>{{end}}</select>
-  <select name="bot" aria-label="Кто"><option value="">Все гости</option>
+  <select name="bot" aria-label="Кто"><option value="">Все посетители</option>
     {{$b := .F.BotKind}}
     <option value="human" {{if eq $b "human"}}selected{{end}}>Люди</option>
     <option value="tool" {{if eq $b "tool"}}selected{{end}}>Скрипты</option>

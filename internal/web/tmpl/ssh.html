@@ -8,7 +8,7 @@
   </div>
 </section>
 <section class="grid" style="--min:300px">
-  <div class="card"><h2>Кто перебирает</h2><div class="list">{{range .Top}}<a class="li" href="/ip/{{index . 0}}"><span class="ip grow">{{index . 0}}</span><b>{{index . 1}}</b></a>{{else}}<p class="empty">Никто.</p>{{end}}</div></div>
+  <div class="card"><h2>Кто подбирает пароль</h2><div class="list">{{range .Top}}<a class="li" href="/ip/{{index . 0}}"><span class="ip grow">{{index . 0}}</span><b>{{index . 1}}</b></a>{{else}}<p class="empty">Никто.</p>{{end}}</div></div>
   <div class="card"><h2>Какие имена</h2><div class="list">{{range .Users}}<div class="li"><span class="grow">{{index . 0}}</span><b>{{index . 1}}</b></div>{{end}}</div><p class="note">«?» перед именем — такого пользователя на сервере нет.</p></div>
 </section>
 <div class="card"><h2>Входы</h2><div class="list">{{range .Accepted}}<a class="li" href="/ip/{{.IP}}"><span class="t">{{date .TS}}</span><span class="ip">{{.IP}}</span><span class="grow">{{.User}}</span></a>{{else}}<p class="empty">Входов не записано.</p>{{end}}</div></div>

@@ -154,3 +154,39 @@ func TestIPCardHistory(t *testing.T) {
 		t.Fatalf("карточка адреса: %d %.300s", w.Code, b)
 	}
 }
+
+// v0.7.1: на каждой странице после входа видна версия (понятно, встало ли обновление),
+// а в текстах нет жаргона прежних версий: «замок», «тень/совет/бой», «гости», «ты».
+func TestWording(t *testing.T) {
+	s, _ := setup(t)
+	old := Version
+	Version = "9.9.9-test"
+	defer func() { Version = old }()
+	h := s.Panel()
+	get := func(p string, c *http.Cookie) string {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("GET", p, nil)
+		if c != nil {
+			r.AddCookie(c)
+		}
+		h.ServeHTTP(w, r)
+		return w.Body.String()
+	}
+	// До входа версию не показываем: посторонним она подсказала бы, что ломать.
+	if b := get("/login", nil); strings.Contains(b, "9.9.9-test") {
+		t.Errorf("/login показывает версию")
+	}
+	c := pwLogin(t, h)
+	bad := []string{"замк", "Замок", "замок", ">тень<", "в тени", "совет", " бою", "SSH мимо", "гост", " ты ", "Ты ", "Твой", "твой", "снимок", "Рубильник", "Пауза после", "Кто приходил"}
+	for _, p := range []string{"/", "/incidents", "/feed", "/ssh", "/ip/192.0.2.1", "/mode", "/bans", "/allow", "/bots", "/learn", "/servers", "/health", "/access", "/audit", "/find?q=nothing"} {
+		b := get(p, c)
+		if !strings.Contains(b, `class="ver"`) || !strings.Contains(b, "v9.9.9-test") {
+			t.Errorf("%s: нет версии", p)
+		}
+		for _, w := range bad {
+			if strings.Contains(b, w) {
+				t.Errorf("%s: старое слово %q", p, w)
+			}
+		}
+	}
+}

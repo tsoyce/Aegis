@@ -49,13 +49,13 @@ func TestPanelLock(t *testing.T) {
 	csrfOf := func(c *http.Cookie) string { return s.sign("c|" + c.Value)[:32] }
 
 	// Замок закрыт: снаружи 403 до входа, API сайтов и обратный канал SSO — мимо замка.
-	if w := do("GET", "/login", street, nil); w.Code != 403 || !strings.Contains(w.Body.String(), "Закрыто замком") {
+	if w := do("GET", "/login", street, nil); w.Code != 403 || !strings.Contains(w.Body.String(), "Вход закрыт") {
 		t.Fatalf("закрытый замок снаружи: %d", w.Code)
 	}
-	if w := do("POST", "/v1/check", street, nil); w.Code == 403 && strings.Contains(w.Body.String(), "замком") {
+	if w := do("POST", "/v1/check", street, nil); w.Code == 403 && strings.Contains(w.Body.String(), "Вход закрыт") {
 		t.Fatal("API сайтов закрыто замком")
 	}
-	if w := do("POST", "/sso/backchannel.php", street, url.Values{}); strings.Contains(w.Body.String(), "замком") {
+	if w := do("POST", "/sso/backchannel.php", street, url.Values{}); strings.Contains(w.Body.String(), "Вход закрыт") {
 		t.Fatal("обратный канал SSO закрыт замком")
 	}
 	// Манифест портала и логотип нужны SSO-провайдеру — мимо замка.
@@ -82,7 +82,7 @@ func TestPanelLock(t *testing.T) {
 	if pw == nil {
 		t.Fatal("нет сессии по паролю")
 	}
-	if w := do("GET", "/access", home, nil, pw); w.Code != 200 || !strings.Contains(w.Body.String(), "Замок закрыт") {
+	if w := do("GET", "/access", home, nil, pw); w.Code != 200 || !strings.Contains(w.Body.String(), "Вход только с доверенных мест") {
 		t.Fatalf("экран «Доступ»: %d", w.Code)
 	}
 	// Открыть на час.
