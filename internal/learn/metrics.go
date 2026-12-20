@@ -131,7 +131,7 @@ type Status struct {
 func (l *Learner) Status(now time.Time) Status {
 	s := Status{Enabled: l.Cfg.Enabled, Cap: l.Cfg.Cap, Detectors: map[string]string{}}
 	for _, d := range Detectors {
-		s.Detectors[d] = l.Cfg.Mode(d)
+		s.Detectors[d] = l.mode(d)
 	}
 	if !l.Cfg.Enabled {
 		return s

@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/tsoyce/aegis/internal/engine"
 	"github.com/tsoyce/aegis/internal/learn"
 )
 
@@ -16,7 +18,15 @@ import (
 const learnStepUp = 20
 
 type detRow struct {
-	Name, ModeText, Class, What string
+	Det, Mode, Name, ModeText, Class, What string
+	Over                                   bool // v0.8: режим выбран в панели
+	Opts                                   []modeOpt
+}
+
+// modeOpt — пункт выбора режима; Off — страж качества его не пускает.
+type modeOpt struct {
+	V, T string
+	Off  bool
 }
 
 var detNames = map[string][2]string{
@@ -39,16 +49,27 @@ func (s *Server) learnPage(w http.ResponseWriter, r *http.Request) {
 	st := l.Status(now)
 	var dets []detRow
 	live := false
+	frozen := l.Frozen()
 	for _, d := range learn.Detectors {
-		m := l.Cfg.Mode(d)
-		if m == learn.ModeAdvise || m == learn.ModeActive {
-			live = true
+		m := l.Mode(d)
+		if d != learn.DetSiege && (m == learn.ModeAdvise || m == learn.ModeActive) {
+			live = true // волна атак баллов не добавляет: баннер «влияет на счёт» не про неё
 		}
-		dets = append(dets, detRow{Name: detNames[d][0], What: detNames[d][1], ModeText: modeText[m][0], Class: modeText[m][1]})
+		row := detRow{Det: d, Mode: m, Name: detNames[d][0], What: detNames[d][1], ModeText: modeText[m][0], Class: modeText[m][1], Over: l.Overridden(d)}
+		for _, o := range []string{learn.ModeOff, learn.ModeShadow, learn.ModeAdvise, learn.ModeActive} {
+			if d == learn.DetSiege && o == learn.ModeAdvise {
+				continue
+			}
+			live := o == learn.ModeAdvise || o == learn.ModeActive
+			row.Opts = append(row.Opts, modeOpt{V: o, T: modeText[o][0], Off: live && d != learn.DetSiege && frozen != "" && o != m})
+		}
+		dets = append(dets, row)
 	}
-	data := map[string]any{"Title": "Опыт", "St": st, "Dets": dets, "Live": live, "Frozen": l.Frozen(),
+	data := map[string]any{"Title": "Опыт", "St": st, "Dets": dets, "Live": live, "Frozen": frozen,
 		"Siege": l.SiegeInfo(now), "Top": l.Top(15), "Camps": l.Campaigns(), "Msg": r.URL.Query().Get("m")}
+	data["Hold"], data["HoldAt"] = l.HoldInfo()
 	if st.Enabled {
+		data["Versions"], _ = l.Versions()
 		data["Props"] = s.E.Proposals()
 		data["Rules"] = s.E.RulePaths()
 	}
@@ -89,6 +110,45 @@ func (s *Server) learnAction(w http.ResponseWriter, r *http.Request) {
 			msg = fmt.Sprintf("К-%d: %s", id, map[string]string{"bad": "сканеры", "good": "свои", "": "решение снято"}[v])
 			s.E.Audit(who, do, "К-"+strconv.Itoa(id), "")
 		}
+	case "camp_ban":
+		// v0.8: «это сканеры» → бан сетей кампании по лестнице.
+		id, _ := strconv.Atoi(r.FormValue("camp"))
+		var res engine.CampaignBan
+		if res, err = s.E.BanCampaign(id, who); err == nil {
+			msg = fmt.Sprintf("К-%d: в бане сетей %d", id, len(res.Banned))
+			if len(res.Skipped) > 0 {
+				sk := res.Skipped
+				if len(sk) > 3 {
+					sk = append(sk[:3:3], "…")
+				}
+				msg += fmt.Sprintf(", пропущено %d (%s)", len(res.Skipped), strings.Join(sk, "; "))
+			}
+			s.E.Audit(who, "camp_ban", "К-"+strconv.Itoa(id), strings.Join(res.Banned, " "))
+		}
+	case "mode":
+		// v0.8: режим детектора из панели; совет и бой — под стражем качества.
+		var ch learn.ModeChange
+		if ch, err = s.E.Learn.SetMode(r.FormValue("det"), r.FormValue("mode")); err == nil {
+			msg = fmt.Sprintf("%s: %s", detNames[ch.Det][0], modeText[ch.To][0])
+			s.E.Audit(who, "learn_mode", ch.Det, ch.From+" → "+ch.To)
+		}
+	case "rollback":
+		// v0.8: откат к хранимому снимку, он же закрепляется.
+		v, _ := strconv.Atoi(r.FormValue("version"))
+		var nv int
+		if nv, err = s.E.Learn.Rollback(v, who, time.Now()); err == nil {
+			msg = fmt.Sprintf("Действует снимок %d (копия %d), закреплён", nv, v)
+			s.E.Audit(who, "learn_rollback", strconv.Itoa(v), fmt.Sprintf("новая версия %d", nv))
+		}
+	case "hold", "release":
+		why := ""
+		if do == "hold" {
+			why = "закреплён вручную (" + who + ")"
+		}
+		if err = s.E.Learn.SetHold(why, time.Now()); err == nil {
+			msg = map[string]string{"hold": "Снимок закреплён: ночи копят счёт, баллы не меняются", "release": "Закрепление снято: со следующей ночи баллы снова обновляются"}[do]
+			s.E.Audit(who, "learn_"+do, "", "")
+		}
 	default:
 		err = fmt.Errorf("неизвестное действие")
 	}
@@ -96,4 +156,10 @@ func (s *Server) learnAction(w http.ResponseWriter, r *http.Request) {
 		msg = err.Error()
 	}
 	http.Redirect(w, r, "/learn?m="+urlq(msg), http.StatusSeeOther)
+}
+
+// hold — закрепление снимка для /api/learn ("" — нет).
+func hold(l *learn.Learner) string {
+	h, _ := l.HoldInfo()
+	return h
 }
