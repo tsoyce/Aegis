@@ -1,0 +1,22 @@
+{{define "content"}}
+<header class="ph"><div><h1>Белый список</h1><p class="sub">Эти адреса и сети Aegis не банит никогда. Они же считаются доверенными местами для панели.</p></div></header>
+{{with .Msg}}<p class="banner ok">{{template "i" "check"}}<span>{{.}}</span></p>{{end}}
+<div class="card">
+  <div class="ch"><h2>Ты сейчас</h2><span class="chip {{if .Own}}c-ok{{else}}c-warn{{end}}">{{if .Own}}в списке{{else}}не в списке{{end}}</span></div>
+  <p><span class="ip">{{.Viewer}}</span> <span class="mute">{{if .Own}}— {{.Why}}{{else}}— добавь его, прежде чем включать защиту{{end}}</span></p>
+</div>
+<div class="card">
+  <h2>Добавить</h2>
+  <form method="post" class="form">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <input name="cidr" id="cidr" placeholder="Адрес или сеть, например 192.0.2.0/24" aria-label="Адрес или сеть" required {{if not .Own}}value="{{.Viewer}}"{{end}}>
+    <input name="note" id="note" placeholder="Подпись: дом, офис" aria-label="Подпись" maxlength="60">
+    <button class="btn">Добавить</button>
+  </form>
+</div>
+<div class="card">
+  <div class="ch"><h2>В списке</h2><span class="chip">{{len .Rows}}</span></div>
+  <div class="list">{{range .Rows}}<div class="li"><span class="ip">{{.CIDR}}</span><span class="mute small grow">{{.Note}}</span></div>{{else}}<p class="empty">Пусто.</p>{{end}}</div>
+  <p class="note" style="margin-top:12px">Записи с подписью «из конфига» живут в <code>/etc/aegis/aegis.toml</code>. Убрать запись из панели пока нельзя.</p>
+</div>
+{{end}}

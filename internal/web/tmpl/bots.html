@@ -1,7 +1,7 @@
 {{define "content"}}
-<h1>Боты</h1>
-{{with .Msg}}<p class="banner ok">{{.}}</p>{{end}}
-<div class="card botstate">
+<header class="ph"><div><h1>Боты</h1><p class="sub">Правила для ИИ-краулеров по сайтам. Люди и поисковики не затрагиваются.</p></div></header>
+{{with .Msg}}<p class="banner ok">{{template "i" "check"}}<span>{{.}}</span></p>{{end}}
+<div class="card">
   {{if not .Enabled}}
   <p><b>Правила сохраняются, но в nginx пока не применяются.</b> Включается один раз на сервере: <code>aegis nginx-enable</code>. Выключить и убрать всё: <code>aegis nginx-off</code>.</p>
   {{else if not .Applied}}
@@ -11,28 +11,26 @@
   {{else}}
   <p><span class="chip c-ban">не применено</span> {{date .Result.At}}: {{.Result.Error}}</p>
   {{end}}
-  <p class="note">«Замедлить» — не больше 30 запросов в минуту на бота и сайт. «Закрыть» — 1 запрос в минуту. Сверх лимита бот получает 429 («слишком часто»), люди и поисковики не затрагиваются. Каждое применение проверяется <code>nginx -t</code>, при ошибке прежние правила возвращаются.</p>
+  <p class="note" style="margin-top:8px">«Замедлить» — не больше 30 запросов в минуту на бота и сайт, «закрыть» — 1 в минуту; сверх лимита — 429. Каждое применение проверяется <code>nginx -t</code>, при ошибке прежние правила возвращаются.</p>
 </div>
-<form method="post" class="bots">
+<form method="post" class="bots stack" style="gap:16px">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
-<h2>Все сайты · за неделю</h2>
-<div class="card list">
-  <div class="li"><span class="grow"><b>Все ИИ-краулеры</b></span><span></span>{{template "act" (pair "a|*|*" .All)}}</div>
+<div class="card"><h2>Все сайты · за неделю</h2>
+<div class="list">
+  <div class="li"><b class="grow">Все ИИ-краулеры</b>{{template "act" (pair "a|*|*" .All)}}</div>
   {{range .Global}}<div class="li"><span class="grow">{{.Name}}</span><span class="mute">{{num .N}}</span>{{template "act" (pair (printf "a|*|%s" .Name) .Action)}}</div>{{end}}
-</div>
-<h2>По сайтам · ИИ-краулеры за неделю</h2>
-<div class="sites">
+</div></div>
+<div class="grid" style="--min:320px">
 {{range .Sites}}{{$site := .Site}}
-<div class="card list">
-  <div class="li"><span class="grow"><b>{{.Site}}</b></span><span class="mute">{{num .N}}</span>{{template "act" (pair (printf "a|%s|*" .Site) .Action)}}</div>
+<div class="card"><div class="list">
+  <div class="li"><b class="grow">{{.Site}}</b><span class="mute">{{num .N}}</span>{{template "act" (pair (printf "a|%s|*" .Site) .Action)}}</div>
   {{range .Bots}}<div class="li sub"><span class="grow">{{.Name}}</span><span class="mute">{{num .N}}</span>{{template "act" (pair (printf "a|%s|%s" $site .Name) .Action)}}</div>{{end}}
+</div></div>
+{{else}}<p class="empty">За неделю ИИ-краулеров не было.</p>{{end}}
 </div>
-{{else}}<p class="mute">За неделю ИИ-краулеров не было.</p>{{end}}
-</div>
-<div class="actions"><button class="btn pri">Сохранить{{if .Enabled}} и применить{{end}}</button></div>
+<div class="sticky-act"><button class="btn pri">Сохранить{{if .Enabled}} и применить{{end}}</button></div>
 </form>
 {{end}}
-
 {{define "act"}}<select name="{{.K}}" aria-label="Что делать">
   <option value="" {{if eq .V ""}}selected{{end}}>{{if eq .K "a|*|*"}}пускать{{else}}как везде{{end}}</option>
   <option value="allow" {{if eq .V "allow"}}selected{{end}}>пускать</option>

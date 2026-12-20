@@ -1,81 +1,105 @@
 {{define "content"}}
 <h1 class="sr-only">Обзор</h1>
-<section class="hero">
-  <div class="card big">
-    <span class="k">Неверных паролей SSH за сутки</span>
+{{with .Msg}}<p class="banner ok">{{template "i" "check"}}<span>{{.}}</span></p>{{end}}
+<section class="grid" style="--min:300px">
+  <div class="card shield {{if .Paused}}paused{{else if .Enforcing}}on{{else}}off{{end}}">
+    <div class="state">
+      <span class="badge">{{if .Enforcing}}{{template "i" "shield"}}{{else}}{{template "i" "shield-off"}}{{end}}</span>
+      <div><span class="v">{{if .Paused}}Пауза после panic{{else if .Enforcing}}Защита включена{{else}}Защита отключена{{end}}</span>
+      <p class="mute small">{{if .Paused}}Правила сняты, баны только записываются.{{else if .Enforcing}}Нарушители уходят в фаервол по лестнице сроков.{{else}}Aegis видит всех и пишет, кого забанил бы, но не банит.{{end}}</p></div>
+    </div>
+    <div class="stats">
+      <a class="stat" href="/bans"><b>{{num .InBan}}</b><span>{{.BanLabel}}</span></a>
+      <a class="stat" href="/allow"><b>{{.AllowN}}</b><span>в белом списке</span></a>
+    </div>
+    <form method="post" action="/mode">
+      <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="back" value="/">
+      {{if .Paused}}<button class="btn pri" name="do" value="resume">Снять паузу</button>
+      {{else if .Enforcing}}<button class="btn" name="do" value="observe">Отключить защиту</button>
+      {{else if .Own}}<label class="check"><input type="checkbox" name="confirm" id="confirm"> Понимаю, Aegis начнёт банить</label><button class="btn safe" name="do" value="enforce">{{template "i" "shield"}}Включить</button>
+      {{else}}<span class="mute small">Включить можно только с адреса из белого списка: иначе первым забанят тебя.</span>{{end}}
+    </form>
+  </div>
+  <div class="card stack" style="gap:6px">
+    <span class="mute small">Неверных паролей SSH за сутки</span>
     <span class="xl">{{num .Fails}}</span>
-    <span class="mute small">с {{num .FailIPs}} адресов{{if .Invalid}} · ещё {{num .Invalid}} попыток с чужими именами{{end}}</span>
-    <div class="subs">
-      <a href="/bans"><b>{{num .InBan}}</b><span>{{.BanLabel}}{{if .LastHour}}, +{{.LastHour}} за час{{end}}</span></a>
-      <a href="/ssh"{{if .NewLogins}} class="alarm"{{end}}><b>{{.NewLogins}}</b><span>новых входов по SSH</span></a>
+    <span class="mute small">с {{num .FailIPs}} адресов{{if .Invalid}} · ещё {{num .Invalid}} с чужими именами{{end}}</span>
+    <div class="stats" style="margin-top:auto;padding-top:16px">
+      <a class="stat" href="/bans"><b>+{{.LastHour}}</b><span>банов за час</span></a>
+      <a class="stat" href="/ssh"><b{{if .NewLogins}} style="color:var(--acc)"{{end}}>{{.NewLogins}}</b><span>новых входов SSH</span></a>
     </div>
   </div>
-  <div class="card chart">
-    <div class="head"><h2>По часам</h2><span class="mute small">{{.Peak}}</span></div>
-    <div class="bars" role="img" aria-label="Неверные пароли SSH по часам за сутки">
-      {{$m := .MaxH}}{{range .Hourly}}<i style="--h:{{pct . $m}}%" title="{{.}}"></i>{{end}}
-    </div>
-    <div class="axis mute"><span>сутки назад</span><span>12 ч</span><span>сейчас</span></div>
+  <div class="card chartcard">
+    <div class="ch"><h2>{{template "i" "chart"}}SSH по часам</h2><span class="mute small">{{.Peak}}</span></div>
+    <div class="bars" role="img" aria-label="Неверные пароли SSH по часам за сутки">{{$m := .MaxH}}{{range .Hourly}}<i style="--h:{{pct . $m}}%"{{if and $m (eq . $m)}} class="pk"{{end}} title="{{.}}"></i>{{end}}</div>
+    <div class="axis"><span>сутки назад</span><span>12 ч</span><span>сейчас</span></div>
   </div>
 </section>
 
-<section class="servers" aria-label="Серверы">
-  <article class="card server">
-    <div class="head">
-      <div><h2><a href="/servers/{{.SelfName}}"><i class="dot ok"></i>Этот сервер{{if ne .SelfTitle .SelfName}} · {{.SelfTitle}}{{end}}</a></h2><span class="mute small">{{.Host}} · Aegis {{.Version}}</span></div>
-      <span class="chip {{if .Paused}}c-w{{else if .Observe}}c-w{{else}}c-ban{{end}}">{{if .Paused}}Пауза{{else if .Observe}}Наблюдение{{else}}Защита включена{{end}}</span>
-    </div>
-    <div class="kpis">
-      <a href="/ssh"><b>{{num .Fails}}</b><span>SSH мимо</span></a>
-      <a href="/bans"><b>{{num .InBan}}</b><span>в бане</span></a>
-      <a href="/feed"><b>{{num .Web}}</b><span>запросов к сайтам</span></a>
-      <div><b>{{num .Tracked}}</b><span>адресов в памяти</span></div>
-    </div>
-    {{with .Load}}{{if .MemAll}}
-    <div class="meters">
-      <div{{if gt .LoadPct 85}} class="hi"{{end}}><span>нагрузка</span><i><b style="--w:{{.LoadPct}}%"></b></i><span>{{printf "%.2f" .Load1}}</span></div>
-      <div{{if gt .MemPct 85}} class="hi"{{end}}><span>память</span><i><b style="--w:{{.MemPct}}%"></b></i><span>{{.MemPct}}%</span></div>
-      <div{{if gt .DiskPct 85}} class="hi"{{end}}><span>диск</span><i><b style="--w:{{.DiskPct}}%"></b></i><span>{{.DiskPct}}%</span></div>
-    </div>
-    {{end}}{{end}}
-    <div class="tags">
-      <a href="/health">датчики {{.SensorsOK}}/{{.Sensors}}</a>
-      <span>люди: {{num .Humans}} адресов</span>
-      {{if .AI}}<a href="/bots">ИИ-краулеры: {{num .AI}} запросов, {{.AIBots}} ботов</a>{{end}}
-      {{if .Learn}}<span>опыт: в тени</span>{{end}}
-    </div>
-  </article>
-  {{range .Peers}}{{$n := .Name}}
-  <article class="card server peer">
-    <div class="head">
-      <div><h2><a href="/servers/{{.Name}}"><i class="dot {{if or .Stale (not .Snap)}}bad{{else}}ok{{end}}"></i>{{.Title}}</a></h2><span class="mute small">{{with .Snap}}{{.Host}} · Aegis {{.Version}}{{else}}снимков ещё не было{{end}}{{if .Stale}}{{if .Snap}} · нет связи {{ago .Seen}}{{end}}{{end}}</span></div>
-      {{with .Snap}}<span class="chip {{if eq .Mode "enforce"}}c-ban{{else}}c-w{{end}}">{{if eq .Mode "paused"}}Пауза{{else if eq .Mode "enforce"}}Защита включена{{else}}Наблюдение{{end}}</span>{{end}}
-    </div>
-    {{with .Snap}}
-    <div class="kpis">
-      <a href="/servers/{{$n}}"><b>{{num .SSHFail24h}}</b><span>SSH мимо</span></a>
-      <a href="/servers/{{$n}}"><b>{{num .ActiveBans}}</b><span>в бане</span></a>
-      {{with .Fail2ban}}{{if .Running}}<a href="/servers/{{$n}}"><b>{{range $i, $j := .Jails}}{{if $i}}+{{end}}{{$j.Banned}}{{end}}</b><span>в бане у fail2ban</span></a>{{end}}{{end}}
-      <div><b>{{load .Load1}}</b><span>нагрузка</span></div>
-    </div>
+<section aria-label="Серверы" class="stack" style="gap:12px">
+  <div class="ch"><h2>{{template "i" "server"}}Серверы</h2><a class="more" href="/servers">Все серверы</a></div>
+  <div class="grid" style="--min:340px">
+    <a class="card srv" href="/servers/{{.SelfName}}">
+      <div class="ch" style="margin:0"><span class="name"><i class="dot ok"></i>{{.SelfTitle}}</span><span class="chip {{if .Paused}}c-ban{{else if .Observe}}c-warn{{else}}c-ok{{end}}">{{if .Paused}}пауза{{else if .Observe}}наблюдение{{else}}защищён{{end}}</span></div>
+      <span class="meta">этот сервер · {{.Host}} · Aegis {{.Version}}</span>
+      <div class="stats">
+        <div class="stat"><b>{{num .Fails}}</b><span>SSH мимо</span></div>
+        <div class="stat"><b>{{num .InBan}}</b><span>в бане</span></div>
+        <div class="stat"><b>{{num .Web}}</b><span>к сайтам</span></div>
+      </div>
+      {{with .Load}}{{if .MemAll}}<div class="meters">
+        <div{{if gt .LoadPct 85}} class="hi"{{end}}><span>нагрузка</span><i><b style="--w:{{.LoadPct}}%"></b></i><span>{{printf "%.2f" .Load1}}</span></div>
+        <div{{if gt .MemPct 85}} class="hi"{{end}}><span>память</span><i><b style="--w:{{.MemPct}}%"></b></i><span>{{.MemPct}}%</span></div>
+        <div{{if gt .DiskPct 85}} class="hi"{{end}}><span>диск</span><i><b style="--w:{{.DiskPct}}%"></b></i><span>{{.DiskPct}}%</span></div>
+      </div>{{end}}{{end}}
+    </a>
+    {{range .Peers}}{{$n := .Name}}
+    <a class="card srv" href="/servers/{{.Name}}">
+      <div class="ch" style="margin:0"><span class="name"><i class="dot {{if or .Stale (not .Snap)}}bad{{else}}ok{{end}}"></i>{{.Title}}</span>{{with .Snap}}<span class="chip {{if eq .Mode "paused"}}c-ban{{else if eq .Mode "enforce"}}c-ok{{else}}c-warn{{end}}">{{if eq .Mode "paused"}}пауза{{else if eq .Mode "enforce"}}защищён{{else}}наблюдение{{end}}</span>{{end}}</div>
+      <span class="meta">{{with .Snap}}{{.Host}} · Aegis {{.Version}}{{else}}снимков ещё не было{{end}}{{if .Stale}}{{if .Snap}} · нет связи {{ago .Seen}}{{end}}{{else if .Snap}} · снимок {{ago .Seen}}{{end}}</span>
+      {{with .Snap}}
+      <div class="stats">
+        <div class="stat"><b>{{num .SSHFail24h}}</b><span>SSH мимо</span></div>
+        <div class="stat"><b>{{num .ActiveBans}}</b><span>в бане</span></div>
+        {{with .Fail2ban}}{{if .Running}}<div class="stat"><b>{{range $i, $j := .Jails}}{{if $i}}+{{end}}{{$j.Banned}}{{end}}</b><span>у fail2ban</span></div>{{end}}{{end}}
+      </div>
+      <div class="meters">
+        <div{{if gt (loadpct .Load1) 85}} class="hi"{{end}}><span>нагрузка</span><i><b style="--w:{{loadpct .Load1}}%"></b></i><span>{{load .Load1}}</span></div>
+        <div{{if gt (usedpct .MemTotal .MemAvail) 85}} class="hi"{{end}}><span>память</span><i><b style="--w:{{usedpct .MemTotal .MemAvail}}%"></b></i><span>{{usedpct .MemTotal .MemAvail}}%</span></div>
+        <div{{if gt (usedpct .DiskTotal .DiskFree) 85}} class="hi"{{end}}><span>диск</span><i><b style="--w:{{usedpct .DiskTotal .DiskFree}}%"></b></i><span>{{usedpct .DiskTotal .DiskFree}}%</span></div>
+      </div>
+      {{end}}
+    </a>
     {{end}}
-    <div class="tags"><a href="/servers/{{.Name}}">Открыть панель сервера →</a></div>
-  </article>
-  {{end}}
+  </div>
 </section>
 
-<section class="two">
+<section class="grid" style="--min:360px">
   <div class="card">
-    <div class="head"><h2>Инциденты · сутки</h2><a href="/incidents" class="more">Все за неделю</a></div>
-    {{template "inc" .Incidents}}
+    <div class="ch"><h2>{{template "i" "alert"}}Инциденты · сутки</h2><a href="/incidents" class="more">Все за неделю</a></div>
+    <div class="list">{{template "inc" .Incidents}}</div>
     {{if .MoreInc}}<a class="more" href="/incidents">Ещё {{.MoreInc}}</a>{{end}}
   </div>
   <div class="card">
-    <div class="head"><h2>Требует внимания</h2>{{with .Attn}}<span class="mute small">{{len .}}</span>{{end}}</div>
+    <div class="ch"><h2>{{template "i" "check"}}Требует внимания</h2>{{with .Attn}}<span class="chip c-warn">{{len .}}</span>{{end}}</div>
+    <div class="list">
     {{range .Attn}}<a class="attn" href="{{.Href}}"><i class="dot {{.Level}}"></i><span><b>{{.Title}}</b>{{with .D}}<span class="mute small">{{.}}</span>{{end}}</span></a>
-    {{else}}<p class="calm"><i class="dot ok"></i>Всё спокойно: датчики живы, защита работает, чужих входов не было.</p>{{end}}
+    {{else}}<p class="calm"><i class="dot ok"></i>Всё спокойно: датчики живы, чужих входов не было.</p>{{end}}
+    </div>
+  </div>
+</section>
+
+<section class="grid" style="--min:300px">
+  <div class="card">
+    <div class="ch"><h2>{{template "i" "term"}}Кто перебирает SSH</h2><a class="more" href="/ssh">SSH</a></div>
+    <div class="list top5">{{range .TopSSH}}<a class="li" href="/ip/{{.K}}"><span class="ip">{{.K}}</span><b>{{num .N}}</b><span class="bar"><i style="--w:{{.W}}%"></i></span></a>{{else}}<p class="empty">За сутки никто.</p>{{end}}</div>
+  </div>
+  <div class="card">
+    <div class="ch"><h2>{{template "i" "bot"}}Боты за сутки</h2><a class="more" href="/bots">Боты</a></div>
+    <div class="list top5">{{range .BotBars}}<div class="li"><span>{{.K}}</span><b>{{num .N}}</b><span class="bar"><i style="--w:{{.W}}%;background:var(--info)"></i></span></div>{{else}}<p class="empty">Ботов не было.</p>{{end}}</div>
+    <p class="note" style="margin-top:12px">Люди: {{num .Humans}} адресов, {{num .HumanHits}} запросов{{if .AI}} · ИИ-краулеры: {{num .AI}} запросов от {{.AIBots}}{{end}}.</p>
   </div>
 </section>
 {{end}}
-{{define "inc"}}{{range .}}<a class="inc" href="{{.Href}}"><span class="t mute">{{hm .To}}</span><span><b>{{.Title}}</b><span class="mute small">{{.Summary}}</span></span><span class="chip {{.OutClass}}">{{.OutText}}</span></a>
-{{else}}<p class="mute">Банов не было.</p>{{end}}{{end}}
+{{define "inc"}}{{range .}}<a class="inc" href="{{.Href}}"><span class="t">{{hm .To}}</span><span><b>{{.Title}}</b><span class="mute small">{{.Summary}}</span></span><span class="chip {{.OutClass}}">{{.OutText}}</span></a>
+{{else}}<p class="empty">Банов не было.</p>{{end}}{{end}}

@@ -1,24 +1,51 @@
 {{define "content"}}
 {{$c := .C}}{{$csrf := .CSRF}}
-<p><a href="/servers" class="mute">← Серверы</a></p>
-<h1>{{$c.Title}}{{if $c.Label}} <span class="mute small">{{$c.Name}}</span>{{end}}</h1>
-{{with .Msg}}<p class="banner ok">{{.}}</p>{{end}}
-{{if $c.Self}}<p class="banner ok">Это сервер, на котором открыта панель. Управление — в разделах <a href="/mode">Режим</a>, <a href="/bans">Баны</a>, <a href="/access">Доступ</a>.</p>{{else if not $c.Snap}}<p class="banner warn">Снимков с этого сервера ещё не было. Проверь <code>[bridge]</code> на нём и <code>journalctl -u aegis</code>.</p>{{else if $c.Stale}}<p class="banner warn">Нет связи: последний снимок пришёл {{date $c.Seen}}. Команды дойдут, когда сервер вернётся (если не пройдёт 15 минут).</p>{{else}}<p class="banner ok">На связи: снимок {{ago $c.Seen}}{{with $c.From}} с {{.}}{{end}}.</p>{{end}}
+<a class="crumb" href="/servers">← Серверы</a>
+<header class="ph"><div><h1>{{$c.Title}}{{if $c.Label}} <span class="mute small">{{$c.Name}}</span>{{end}}</h1>{{with $c.Snap}}<p class="sub">{{.Host}} · Aegis {{.Version}} · работает с {{date .Started}}</p>{{end}}</div>{{with $c.Snap}}<span class="pill {{if eq .Mode "enforce"}}ok{{else if eq .Mode "paused"}}bad{{else}}warn{{end}}">{{template "i" "shield"}}{{if eq .Mode "enforce"}}Защита включена{{else if eq .Mode "paused"}}Пауза{{else}}Наблюдение{{end}}</span>{{end}}</header>
+{{with .Msg}}<p class="banner ok">{{template "i" "check"}}<span>{{.}}</span></p>{{end}}
+{{if $c.Self}}<p class="banner ok"><span>Это сервер, на котором открыта панель. Управление — в разделах <a href="/mode">Режим</a>, <a href="/bans">Баны</a>, <a href="/allow">Белый список</a>, здоровье — во вкладке <a href="/health">Здоровье</a>.</span></p>{{else if not $c.Snap}}<p class="banner"><span>Снимков с этого сервера ещё не было. Проверь <code>[bridge]</code> на нём и <code>journalctl -u aegis</code>.</span></p>{{else if $c.Stale}}<p class="banner bad"><span>Нет связи: последний снимок пришёл {{date $c.Seen}}. Команды дойдут, когда сервер вернётся (если не пройдёт 15 минут).</span></p>{{else}}<p class="banner ok"><span>На связи: снимок {{ago $c.Seen}}{{with $c.From}} с {{.}}{{end}}.</span></p>{{end}}
 
-<form method="post" action="/servers/{{$c.Name}}/label" class="ctl">
-  <input type="hidden" name="csrf" value="{{$csrf}}">
-  <label for="label">Название</label>
-  <input type="text" id="label" name="label" value="{{$c.Label}}" maxlength="40" placeholder="{{$c.Name}}">
-  <button class="btn sm">Сохранить</button>
-  <span class="mute small">видно только в этой панели; имя в конфиге — {{$c.Name}}</span>
-</form>
+
+
+{{with $c.Snap}}
+<section class="grid" style="--min:160px">
+  <div class="card stat"><b>{{num .SSHFail24h}}</b><span>SSH мимо за сутки, с {{num .SSHFailIPs24h}} адресов, ещё {{num .SSHInvalid24h}} чужих имён</span></div>
+  <div class="card stat"><b>{{num .ActiveBans}}</b><span>{{if .Enforcing}}в бане{{else}}был бы бан{{end}}, применено {{.AppliedBans}}</span></div>
+  <div class="card stat"><b>{{num .Web24h}}</b><span>запросов к сайтам, адресов в памяти {{num .Tracked}}</span></div>
+  <div class="card stat"><b>{{load .Load1}}</b><span>нагрузка; память {{mib .MemAvail}} из {{mib .MemTotal}} МБ свободно, диск {{gib .DiskFree}} из {{gib .DiskTotal}} ГБ</span></div>
+</section>
+{{with .SSHHourly}}<div class="card"><div class="ch"><h2>SSH по часам</h2></div>{{$m := 0}}{{range .}}{{if gt . $m}}{{$m = .}}{{end}}{{end}}<div class="bars" role="img" aria-label="Неверные пароли SSH по часам">{{range .}}<i style="--h:{{pct . $m}}%"{{if and $m (eq . $m)}} class="pk"{{end}} title="{{.}}"></i>{{end}}</div><div class="axis"><span>сутки назад</span><span>сейчас</span></div></div>{{end}}
+<div class="grid" style="--min:360px">
+<div class="card"><h2>Агент</h2><div class="list">
+  <div class="li"><b style="min-width:120px">Aegis</b><span class="v grow">{{.Version}} на {{.Host}}, работает с {{date .Started}}</span></div>
+  <div class="li"><b style="min-width:120px">Режим</b><span class="v grow">{{if eq .Mode "enforce"}}защита включена{{else if eq .Mode "paused"}}пауза после panic{{else}}защита отключена: только наблюдение{{end}}</span></div>
+  {{range .Sensors}}<div class="li"><b style="min-width:120px">Датчик {{.Name}}</b><span class="chip {{if .Bad}}c-ban{{else}}c-ok{{end}}">{{if .Bad}}проверить{{else}}норма{{end}}</span><span class="v grow">{{if .Last.IsZero}}событий ещё не было{{else}}последнее {{ago .Last}}{{end}}</span>{{if .Restarts}}<span class="mute small">перезапусков {{.Restarts}}{{with .Err}}: {{.}}{{end}}</span>{{end}}</div>{{end}}
+</div></div>
+{{with .Fail2ban}}
+<div class="card"><h2>fail2ban</h2><div class="list">
+{{if .Running}}{{range .Jails}}<div class="li"><b>{{.Name}}</b><span>в бане {{.Banned}}</span><span class="mute">сейчас ошибаются {{.Failed}}</span><span class="mute grow">всего банов {{.TotalBanned}}</span></div>{{else}}<p class="empty">Тюрем нет.</p>{{end}}{{else}}<p class="empty">{{.Err}}</p>{{end}}
+</div>
+<p class="note" style="margin-top:8px">Aegis только читает состояние fail2ban и ничего в нём не меняет.</p></div>
+{{end}}
+</div>
+<div class="grid" style="--min:360px">
+<div class="card"><h2>Последние баны</h2><div class="list">
+{{range .Bans}}<div class="li"><span class="ip">{{.IP}}</span><span>{{date .At}}</span><span class="chip {{if .Applied}}c-ban{{else}}c-w{{end}}">{{if .Applied}}бан{{else}}был бы{{end}} · {{.Score}}</span><span class="mute grow">{{.Reason}}</span>{{if and (not $c.Self) $c.Control.unban}}<form method="post" action="/servers/{{$c.Name}}/cmd"><input type="hidden" name="csrf" value="{{$csrf}}"><input type="hidden" name="do" value="unban"><input type="hidden" name="arg" value="{{.IP}}"><button class="btn sm">Снять</button></form>{{end}}</div>
+{{else}}<p class="empty">Банов ещё не было.</p>{{end}}
+</div></div>
+<div class="card"><h2>Входы по SSH</h2><div class="list">
+{{range .Logins}}<div class="li"><span>{{date .At}}</span><span class="ip">{{.IP}}</span><span class="grow">{{.User}}</span>{{if .Own}}<span class="chip c-ok">свой адрес</span>{{else}}<span class="chip c-w">не из белого списка</span>{{end}}</div>
+{{else}}<p class="empty">Входов не записано.</p>{{end}}
+</div></div>
+</div>
+{{end}}
 
 {{if and (not $c.Self) $c.Snap}}
+<div class="card stack" style="gap:12px">
 <h2>Управление</h2>
-<div class="card">
-{{if not $c.Control}}<p class="mute">Этот сервер не принимает команды. На нём в <code>/etc/aegis/aegis.toml</code>, раздел <code>[bridge]</code>: <code>control = ["mode", "ban", "unban", "allow"]</code>, затем <code>systemctl restart aegis</code>.</p>{{end}}
+{{if not $c.Control}}<p class="empty">Этот сервер не принимает команды. На нём в <code>/etc/aegis/aegis.toml</code>, раздел <code>[bridge]</code>: <code>control = ["mode", "ban", "unban", "allow"]</code>, затем <code>systemctl restart aegis</code>.</p>{{end}}
 {{if $c.Control.mode}}
-<form method="post" action="/servers/{{$c.Name}}/cmd" class="ctl">
+<form method="post" action="/servers/{{$c.Name}}/cmd" class="form">
   <input type="hidden" name="csrf" value="{{$csrf}}">
   <b>Защита:</b> {{if eq $c.Snap.Mode "enforce"}}включена{{else if eq $c.Snap.Mode "paused"}}пауза после panic{{else}}отключена, только наблюдение{{end}}
   {{if eq $c.Snap.Mode "enforce"}}<button class="btn sm" name="do" value="observe">Отключить защиту</button>
@@ -26,14 +53,14 @@
 </form>
 {{end}}
 {{if $c.Control.ban}}
-<form method="post" action="/servers/{{$c.Name}}/cmd" class="ctl">
+<form method="post" action="/servers/{{$c.Name}}/cmd" class="form">
   <input type="hidden" name="csrf" value="{{$csrf}}"><input type="hidden" name="do" value="ban">
   <b>Бан:</b> <input type="text" name="arg" placeholder="адрес или сеть /24" required> <input type="text" name="ttl" placeholder="срок: 24h (пусто — по лестнице)">
   <button class="btn sm">Забанить</button>
 </form>
 {{end}}
 {{if $c.Control.allow}}
-<form method="post" action="/servers/{{$c.Name}}/cmd" class="ctl">
+<form method="post" action="/servers/{{$c.Name}}/cmd" class="form">
   <input type="hidden" name="csrf" value="{{$csrf}}"><input type="hidden" name="do" value="allow">
   <b>Белый список:</b> <input type="text" name="arg" placeholder="адрес или сеть" required>
   <button class="btn sm"{{if not $.Trusted}} disabled title="Только с доверенного места"{{end}}>Добавить</button>
@@ -43,48 +70,17 @@
 </div>
 {{end}}
 
-{{with $c.Snap}}
-<div class="bento">
-  <div class="tile hot"><span class="k">SSH: неверный пароль, сутки</span><span class="v">{{num .SSHFail24h}}</span><span class="d">с {{num .SSHFailIPs24h}} адресов, ещё {{num .SSHInvalid24h}} чужих имён</span></div>
-  <div class="tile"><span class="k">{{if .Enforcing}}В бане{{else}}Был бы бан{{end}}</span><span class="v">{{num .ActiveBans}}</span><span class="d">применено {{.AppliedBans}}</span></div>
-  <div class="tile"><span class="k">Веб за сутки</span><span class="v">{{num .Web24h}}</span><span class="d">адресов в памяти {{num .Tracked}}</span></div>
-  <div class="tile"><span class="k">Нагрузка</span><span class="v">{{load .Load1}}</span><span class="d">память {{mib .MemAvail}} из {{mib .MemTotal}} МБ свободно, диск {{gib .DiskFree}} из {{gib .DiskTotal}} ГБ</span></div>
-  {{with .SSHHourly}}<div class="tile wide">
-    <span class="k">SSH: неверный пароль по часам, сутки</span>
-    {{$m := 0}}{{range .}}{{if gt . $m}}{{$m = .}}{{end}}{{end}}
-    <div class="bars" role="img" aria-label="Неверные пароли SSH по часам">{{range .}}<i style="--h:{{pct . $m}}%" title="{{.}}"></i>{{end}}</div>
-  </div>{{end}}
-</div>
-<h2>Агент</h2>
-<div class="card list health">
-  <div class="li"><span class="k">Aegis</span><span class="v grow">{{.Version}} на {{.Host}}, работает с {{date .Started}}</span></div>
-  <div class="li"><span class="k">Режим</span><span class="v grow">{{if eq .Mode "enforce"}}защита включена{{else if eq .Mode "paused"}}пауза после panic{{else}}защита отключена: только наблюдение{{end}}</span></div>
-  {{range .Sensors}}<div class="li"><span class="k">Датчик {{.Name}}</span><span class="chip {{if .Bad}}c-ban{{else}}c-ok{{end}}">{{if .Bad}}проверить{{else}}норма{{end}}</span><span class="v grow">{{if .Last.IsZero}}событий ещё не было{{else}}последнее {{ago .Last}}{{end}}</span>{{if .Restarts}}<span class="mute d">перезапусков {{.Restarts}}{{with .Err}}: {{.}}{{end}}</span>{{end}}</div>{{end}}
-</div>
-{{with .Fail2ban}}
-<h2>fail2ban</h2>
-<div class="card list">
-{{if .Running}}{{range .Jails}}<div class="li"><b>{{.Name}}</b><span>в бане {{.Banned}}</span><span class="mute">сейчас ошибаются {{.Failed}}</span><span class="mute grow">всего банов {{.TotalBanned}}</span></div>{{else}}<p class="mute">Тюрем нет.</p>{{end}}{{else}}<p class="mute">{{.Err}}</p>{{end}}
-</div>
-<p class="note">Aegis только читает состояние fail2ban и ничего в нём не меняет.</p>
-{{end}}
-<h2>Последние баны</h2>
-<div class="card list">
-{{range .Bans}}<div class="li"><span class="ip">{{.IP}}</span><span>{{date .At}}</span><span class="chip {{if .Applied}}c-ban{{else}}c-w{{end}}">{{if .Applied}}бан{{else}}был бы{{end}} · {{.Score}}</span><span class="mute grow">{{.Reason}}</span>{{if and (not $c.Self) $c.Control.unban}}<form method="post" action="/servers/{{$c.Name}}/cmd"><input type="hidden" name="csrf" value="{{$csrf}}"><input type="hidden" name="do" value="unban"><input type="hidden" name="arg" value="{{.IP}}"><button class="btn sm">Снять</button></form>{{end}}</div>
-{{else}}<p class="mute">Банов ещё не было.</p>{{end}}
-</div>
-<h2>Входы по SSH</h2>
-<div class="card list">
-{{range .Logins}}<div class="li"><span>{{date .At}}</span><span class="ip">{{.IP}}</span><span class="grow">{{.User}}</span>{{if .Own}}<span class="chip c-ok">свой адрес</span>{{else}}<span class="chip c-w">не из белого списка</span>{{end}}</div>
-{{else}}<p class="mute">Входов не записано.</p>{{end}}
-</div>
-{{end}}
-
 {{if not $c.Self}}
-<h2>Журнал команд</h2>
-<div class="card list">
+<div class="card"><h2>Журнал команд</h2><div class="list">
 {{range .History}}<div class="li"><span>{{date .Issued}}</span><b>{{.KindText}}</b><span class="ip">{{.Arg}}{{with .TTL}} · {{.}}{{end}}</span><span class="chip {{if eq .Status "ok"}}c-ok{{else if eq .Status "wait"}}c-w{{else}}c-ban{{end}}">{{.StatusText}}</span><span class="mute grow">{{.By}} с {{.From}}{{with .Msg}} — {{.}}{{end}}</span></div>
-{{else}}<p class="mute">Команд ещё не было.</p>{{end}}
-</div>
+{{else}}<p class="empty">Команд ещё не было.</p>{{end}}
+</div></div>
 {{end}}
+<form method="post" action="/servers/{{$c.Name}}/label" class="card form">
+  <input type="hidden" name="csrf" value="{{$csrf}}">
+  <label for="label">Название</label>
+  <input type="text" id="label" name="label" value="{{$c.Label}}" maxlength="40" placeholder="{{$c.Name}}">
+  <button class="btn sm">Сохранить</button>
+  <span class="mute small">видно только в этой панели; имя в конфиге — {{$c.Name}}</span>
+</form>
 {{end}}

@@ -1,10 +1,8 @@
 {{define "content"}}
-<h1>Поиск</h1>
+<header class="ph"><div><h1>Поиск</h1><p class="sub">Адрес (IPv4 или IPv6) откроет карточку, сайт — его ленту.</p></div></header>
 {{if .Sites}}
-<p class="mute">Сайты, в названии которых есть «{{.Q}}»:</p>
-<div class="card list">{{range .Sites}}<a class="li" href="/feed?site={{.}}"><span class="grow">{{.}}</span><span class="mute small">лента сайта</span></a>{{end}}</div>
+<div class="card"><h2>Сайты с «{{.Q}}» в названии</h2><div class="list">{{range .Sites}}<a class="li" href="/feed?site={{.}}"><b class="grow">{{.}}</b><span class="mute small">лента сайта</span></a>{{end}}</div></div>
 {{else}}
-<p>{{if .Q}}По «{{.Q}}» ничего не нашлось.{{else}}Введите, что искать.{{end}}</p>
-<p class="mute">Ищется адрес (IPv4 или IPv6) — откроется его карточка, или сайт — откроется его лента.</p>
+<p class="card">{{if .Q}}По «{{.Q}}» ничего не нашлось.{{else}}Введите, что искать.{{end}}</p>
 {{end}}
 {{end}}
