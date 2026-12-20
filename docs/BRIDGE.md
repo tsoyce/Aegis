@@ -92,6 +92,65 @@
 - **Выключить** — `[bridge] intel = false` на любой стороне: эта сторона не
   шлёт и не берёт. На экране «Опыт» — сколько улик прислал каждый сервер.
 
+## Панель второго сервера через основную (v0.7.2 «Шлюз»)
+
+Вход один: в основную панель (TSOY ID или пароль). Панель второго сервера
+открывается по адресу `aegis-<номер>.tsoy.in`, где номер — постоянный номер
+сервера в конфиге. Имя и IP можно менять, адрес останется прежним.
+
+```
+браузер ─HTTPS─▶ nginx основного ─▶ aegis основного (вход, замок)
+                                     └─▶ 127.0.0.1:8792 ═ обратный SSH-туннель ═▶ aegis второго (127.0.0.1:8790)
+```
+
+- Туннель открывает сам второй сервер (`aegis-tunnel.service`). Для этого на
+  основном заведён отдельный пользователь без shell, его ключ может только
+  слушать `127.0.0.1:8792`. Портов наружу на втором сервере не прибавляется.
+- Основная панель подписывает каждый запрос заголовком `X-Aegis-Proxy`:
+  HMAC с секретом моста по имени сервера, методу, пути, человеку и времени
+  ±60 с. Второй сервер верит ему только с петли и только с `[bridge] gateway = true`.
+- Куки основной панели на чужой адрес не летят. Поэтому вход на адрес
+  второго сервера идёт по минутному билету с основной (`/node/<номер>/enter`)
+  и дальше держится своей кукой на 12 часов. Выход у провайдера гасит и её.
+- API (`/v1/`) и вход (`/login`, `/sso/`) второго сервера через шлюз закрыты.
+  Куки второго сервера на его адрес не ставятся.
+- Замок действует, как на основной панели: адрес второго сервера отдаёт та же
+  основная панель.
+
+Настройка. На основной:
+
+```toml
+[bridge]
+panel_url = "https://aegis.example.com"
+node_host = "aegis-%d.example.com"
+
+[[bridge.peers]]
+name = "vpn"
+secret = "…"
+number = 2
+tunnel = "127.0.0.1:8792"
+```
+
+nginx: `server_name aegis-2.example.com;` с тем же `proxy_pass http://127.0.0.1:8790`,
+что у основной панели, плюс `proxy_set_header Host $host; X-Real-IP $remote_addr;
+X-Forwarded-Proto https; proxy_buffering off;`, и сертификат на этот адрес.
+
+На втором сервере: `[bridge] gateway = true`, а туннель так:
+
+```ini
+# /etc/systemd/system/aegis-tunnel.service
+[Service]
+ExecStart=/usr/bin/ssh -N -i /etc/aegis/tunnel_ed25519 -o IdentitiesOnly=yes \
+  -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+  -o UserKnownHostsFile=/etc/aegis/tunnel_known_hosts -o StrictHostKeyChecking=yes \
+  -R 127.0.0.1:8792:127.0.0.1:8790 aegis-tunnel@основной-сервер
+Restart=always
+RestartSec=10
+```
+
+Ключ на основном, в `~aegis-tunnel/.ssh/authorized_keys`:
+`restrict,port-forwarding,permitlisten="127.0.0.1:8792",command="/bin/false" ssh-ed25519 …`
+
 ## Защита канала
 
 - Подпись: `X-Aegis-Signature: sha256=HMAC-SHA256(secret, "aegis-bridge-v1\n" + имя + "\n" + время + "\n" + тело)`,

@@ -54,7 +54,7 @@
       </div>{{end}}{{end}}
     </a>
     {{range .Peers}}{{$n := .Name}}
-    <a class="card srv" href="/servers/{{.Name}}">
+    <a class="card srv" href="{{if .NodeURL}}{{.NodeURL}}{{else}}/servers/{{.Name}}{{end}}"{{if .NodeURL}} title="Панель сервера {{.Title}}"{{end}}>
       <div class="ch" style="margin:0"><span class="name"><i class="dot {{if or .Stale (not .Snap)}}bad{{else}}ok{{end}}"></i>{{.Title}}</span>{{with .Snap}}<span class="chip {{if eq .Mode "paused"}}c-ban{{else if eq .Mode "enforce"}}c-ok{{else}}c-warn{{end}}">{{if eq .Mode "paused"}}пауза{{else if eq .Mode "enforce"}}защищён{{else}}наблюдение{{end}}</span>{{end}}</div>
       <span class="meta">{{with .Snap}}{{.Host}} · Aegis {{.Version}}{{else}}данных ещё не было{{end}}{{if .Stale}}{{if .Snap}} · нет связи {{ago .Seen}}{{end}}{{else if .Snap}} · данные {{ago .Seen}}{{end}}</span>
       {{with .Snap}}

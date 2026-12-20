@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"regexp"
 	"strings"
@@ -139,6 +140,13 @@ type Config struct {
 		// v0.6.2 «Пульт»: какие команды основной панели принимать: mode, ban,
 		// unban, allow. Пусто — никаких, мост только показывает.
 		Control []string `toml:"control"`
+		// v0.7.2 «Шлюз»: второй сервер пускает в свою панель людей, вошедших в
+		// основную (подписанный заголовок через туннель с петли).
+		Gateway bool `toml:"gateway"`
+		// Основная панель: адрес её самой и шаблон адресов панелей вторых
+		// серверов, %d — номер сервера.
+		PanelURL string `toml:"panel_url"`
+		NodeHost string `toml:"node_host"`
 		// Основная панель: от кого принимать снимки.
 		Peers []BridgePeer `toml:"peers"`
 		// v0.7 «Общий опыт»: обмениваться уликами (жёсткие и ручные плохие
@@ -157,6 +165,11 @@ type Config struct {
 type BridgePeer struct {
 	Name   string `toml:"name"`
 	Secret string `toml:"secret"`
+	// v0.7.2 «Шлюз»: постоянный номер сервера (2, 3, …) — из него адрес
+	// панели aegis-<номер>.tsoy.in — и адрес обратного SSH-туннеля к его
+	// панели на этом сервере (127.0.0.1:8792). Пусто — панель не открывается.
+	Number int    `toml:"number"`
+	Tunnel string `toml:"tunnel"`
 }
 
 // Default — значения, с которыми агент работает без конфига.
@@ -268,6 +281,26 @@ func (c Config) validateBridge() error {
 	}
 	if len(b.Control) > 0 && b.URL == "" {
 		return fmt.Errorf("bridge.control: команды принимает только второй сервер — нужен bridge.url")
+	}
+	if b.Gateway && b.URL == "" {
+		return fmt.Errorf("bridge.gateway: пускать через основную панель может только второй сервер — нужен bridge.url")
+	}
+	nums := map[int]bool{}
+	for _, p := range b.Peers {
+		if p.Number == 0 && p.Tunnel == "" {
+			continue
+		}
+		if p.Number < 2 || p.Number > 999 || nums[p.Number] {
+			return fmt.Errorf("bridge.peers %s: number — 2…999, у каждого свой", p.Name)
+		}
+		nums[p.Number] = true
+		h, _, err := net.SplitHostPort(p.Tunnel)
+		if err != nil || (h != "127.0.0.1" && h != "::1" && h != "localhost") {
+			return fmt.Errorf("bridge.peers %s: tunnel — адрес на петле, например 127.0.0.1:8792", p.Name)
+		}
+		if !strings.HasPrefix(b.PanelURL, "https://") || strings.Count(b.NodeHost, "%d") != 1 {
+			return fmt.Errorf("bridge: для панелей вторых серверов нужны panel_url (https://…) и node_host с %%d, например aegis-%%d.tsoy.in")
+		}
 	}
 	for _, p := range b.Peers {
 		if !bridgeName.MatchString(p.Name) {
