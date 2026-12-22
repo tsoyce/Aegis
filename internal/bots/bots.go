@@ -31,7 +31,10 @@ type Bot struct {
 
 // Поисковики с опубликованной проверкой через reverse + forward DNS.
 var search = []Bot{
-	{"Googlebot", Search, []string{".googlebot.com", ".google.com", ".googleusercontent.com"}},
+	// v0.8.3: без .googleusercontent.com — это имена любых арендованных машин
+	// Google Cloud (*.bc.googleusercontent.com): сканер с UA Googlebot проходил
+	// проверку и получал метку «свой» (замер 22.12: три адреса AS396982).
+	{"Googlebot", Search, []string{".googlebot.com", ".google.com"}},
 	{"Google-InspectionTool", Search, []string{".googlebot.com", ".google.com"}},
 	{"bingbot", Search, []string{".search.msn.com"}},
 	{"YandexBot", Search, []string{".yandex.ru", ".yandex.net", ".yandex.com"}},

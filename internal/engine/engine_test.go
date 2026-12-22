@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -18,12 +19,38 @@ type fw struct {
 	bans     map[netip.Addr]time.Duration
 	nets     map[netip.Prefix]time.Duration
 	setups   int
+	gone     bool  // таблицу сбросили снаружи
+	fail     error // nft не работает
 	teardown int
 }
 
-func (f *fw) Setup([]netip.Prefix) error                 { f.setups++; return nil }
-func (f *fw) Ban(ip netip.Addr, ttl time.Duration) error { f.bans[ip] = ttl; return nil }
-func (f *fw) Unban(ip netip.Addr) error                  { delete(f.bans, ip); return nil }
+func (f *fw) Setup(_ []netip.Prefix, b ban.Bans) error {
+	if f.fail != nil {
+		return f.fail
+	}
+	f.setups++
+	f.gone, f.bans, f.nets = false, b.IPs, b.Nets
+	return nil
+}
+func (f *fw) Missing(b ban.Bans) (string, error) {
+	if f.gone {
+		return "таблицы нет", nil
+	}
+	for ip := range b.IPs {
+		if _, ok := f.bans[ip]; !ok {
+			return "нет бана " + ip.String(), nil
+		}
+	}
+	return "", f.fail
+}
+func (f *fw) Ban(ip netip.Addr, ttl time.Duration) error {
+	if f.gone {
+		return errors.New("нет таблицы")
+	}
+	f.bans[ip] = ttl
+	return nil
+}
+func (f *fw) Unban(ip netip.Addr) error { delete(f.bans, ip); return nil }
 func (f *fw) BanNet(p netip.Prefix, ttl time.Duration) error {
 	if f.nets == nil {
 		f.nets = map[netip.Prefix]time.Duration{}
@@ -137,6 +164,18 @@ func TestFakeGooglebotBanned(t *testing.T) {
 	e.applyVerdict(verifyResult{verifyJob{real, bots.Identify("Googlebot")}, bots.Genuine, "crawl.googlebot.com"})
 	if _, ok := f.bans[real]; ok {
 		t.Fatal("настоящий Googlebot забанен")
+	}
+	if st := e.Scorer.Get(real); st == nil || st.BotOK != bots.Genuine {
+		t.Fatal("настоящий Googlebot не отмечен поисковиком")
+	}
+	// v0.8.3: взломщик паролей с UA Googlebot, чей DNS сошёлся, поисковиком не становится.
+	scan := netip.MustParseAddr("203.0.113.6")
+	for _, v := range []string{"GET", "POST"} {
+		e.Handle(event.Event{Time: t0, Source: event.SourceWeb, Kind: event.WebHit, IP: scan, Verb: v, Path: "/xmlrpc.php", Status: 403, UA: "Googlebot/2.1"})
+	}
+	e.applyVerdict(verifyResult{verifyJob{scan, bots.Identify("Googlebot")}, bots.Genuine, "x.example"})
+	if st := e.Scorer.Get(scan); st == nil || st.BotOK == bots.Genuine {
+		t.Fatal("атаковавший адрес признан поисковиком")
 	}
 }
 

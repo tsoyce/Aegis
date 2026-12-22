@@ -68,7 +68,19 @@ func (l *Learner) Load(now time.Time) error {
 		}
 	}
 	l.model.Version, l.lastSleep = ver, at
+	if ver > 0 {
+		// v0.8.3: страж судит и при запуске — снимок мог быть сделан прежней
+		// версией с прежними правилами (VPN 20.12: пусто при 1 поднятом).
+		l.model.Frozen = l.guard(now)
+	}
 	l.pend = pend
+	for _, lb := range append(append([]store.LearnLabel{}, hist...), pend...) {
+		if lb.Bad && strings.HasPrefix(lb.Source, "rule:") {
+			if ip, err := netip.ParseAddr(lb.IP); err == nil {
+				l.attacked[ip] = true
+			}
+		}
+	}
 	for _, lb := range hist {
 		ip, err := netip.ParseAddr(lb.IP)
 		if err != nil {
@@ -77,7 +89,7 @@ func (l *Learner) Load(now time.Time) error {
 		switch {
 		case lb.Bad && (lb.Source == "ban" || lb.Source == "manual"):
 			l.bans[ip] = append(l.bans[ip], lb.At)
-		case !lb.Bad && lb.Weight >= 0.8:
+		case !lb.Bad && lb.Weight >= 0.8 && !(lb.Source == "bot_ok" && l.attacked[ip]):
 			l.safe[ip] = lb.Source
 		case lb.Bad && strings.HasPrefix(lb.Source, "peer:") && now.Sub(lb.At) <= sightedFor:
 			if old, ok := l.sighted[ip]; !ok || lb.At.After(old.At) {
@@ -234,7 +246,7 @@ func (l *Learner) Sleep(now time.Time) SleepStats {
 		}
 		done := map[string]bool{}
 		for _, k := range keys {
-			if done[k] || detector(k) == "" {
+			if done[k] || detector(k) == "" || (k == net && l.proxy(asn)) {
 				continue
 			}
 			done[k] = true
@@ -460,15 +472,20 @@ func (l *Learner) guard(now time.Time) string {
 	default:
 		return ""
 	}
-	return Verdict(Compute(sh, ls, from, now))
+	return Verdict(Compute(sh, ls, from, now), l.Cfg.GuardMin)
 }
 
 // Verdict — почему совет и бой заморожены ("" — можно).
-func Verdict(m Metrics) string {
+// Verdict; minRaised — меньше поднятых за 14 дней — о точности судить рано.
+func Verdict(m Metrics, minRaised int) string {
 	switch {
 	case m.FalseSafe > 0:
 		return fmt.Sprintf("поднят свой адрес (%d за 14 дней)", m.FalseSafe)
-	case m.Raised >= 50 && m.Precision < 0.95:
+	case m.Raised < minRaised:
+		// v0.8.3: почти пустая модель (новый сервер) не судима — замер на
+		// VPN 20.12: 1 поднятый из 1, «100%», и совет открывался.
+		return fmt.Sprintf("мало данных: опыт поднял %d адресов за 14 дней, для решения нужно %d", m.Raised, minRaised)
+	case m.Raised > 0 && m.Precision < 0.95:
 		return fmt.Sprintf("подтверждённость %.0f%% ниже 95%%", m.Precision*100)
 	}
 	return ""

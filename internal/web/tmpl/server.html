@@ -20,7 +20,7 @@
 <div class="card"><h2>Агент</h2><div class="list">
   <div class="li"><b style="min-width:120px">Aegis</b><span class="v grow">{{.Version}} на {{.Host}}, работает с {{date .Started}}</span></div>
   <div class="li"><b style="min-width:120px">Режим</b><span class="v grow">{{if eq .Mode "enforce"}}защита включена{{else if eq .Mode "paused"}}аварийная пауза{{else}}защита отключена: только наблюдение{{end}}</span></div>
-  {{range .Sensors}}<div class="li"><b style="min-width:120px">Датчик {{.Name}}</b><span class="chip {{if .Bad}}c-ban{{else}}c-ok{{end}}">{{if .Bad}}проверить{{else}}норма{{end}}</span><span class="v grow">{{if .Last.IsZero}}событий ещё не было{{else}}последнее {{ago .Last}}{{end}}</span>{{if .Restarts}}<span class="mute small">перезапусков {{.Restarts}}{{with .Err}}: {{.}}{{end}}</span>{{end}}</div>{{end}}
+  {{range .Sensors}}<div class="li"><b style="min-width:120px">Датчик {{.Name}}</b><span class="chip {{if .Bad}}c-ban{{else}}c-ok{{end}}">{{if .Bad}}проверить{{else}}норма{{end}}</span><span class="v grow">{{if and .Err (not .Restarts)}}{{.Err}}{{else if .Last.IsZero}}событий ещё не было{{else}}последнее {{ago .Last}}{{end}}</span>{{if .Restarts}}<span class="mute small">перезапусков {{.Restarts}}{{with .Err}}: {{.}}{{end}}</span>{{end}}</div>{{end}}
 </div></div>
 {{with .Fail2ban}}
 <div class="card"><h2>fail2ban</h2><div class="list">

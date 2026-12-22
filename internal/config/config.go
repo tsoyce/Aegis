@@ -4,6 +4,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"regexp"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/tsoyce/aegis/internal/allow"
+	"github.com/tsoyce/aegis/internal/ban"
 	"github.com/tsoyce/aegis/internal/learn"
 	"github.com/tsoyce/aegis/internal/score"
 )
@@ -67,6 +69,9 @@ type Config struct {
 		// баним всю подсеть. 0 — не банить подсети.
 		Crowd       int      `toml:"crowd"`
 		CrowdWindow Duration `toml:"crowd_window"`
+		// v0.8.3: сети CDN. Адрес отсюда банится только за SSH, подсеть —
+		// никогда. Пустой список — без этой защиты.
+		CDN []string `toml:"cdn"`
 	} `toml:"ban"`
 
 	Store struct {
@@ -169,7 +174,7 @@ type BridgePeer struct {
 	Name   string `toml:"name"`
 	Secret string `toml:"secret"`
 	// v0.8.1 «Шлюз»: постоянный номер сервера (2, 3, …) — из него адрес
-	// панели aegis-<номер>.tsoy.in — и адрес обратного SSH-туннеля к его
+	// панели aegis-<номер>.example.com — и адрес обратного SSH-туннеля к его
 	// панели на этом сервере (127.0.0.1:8792). Пусто — панель не открывается.
 	Number int    `toml:"number"`
 	Tunnel string `toml:"tunnel"`
@@ -195,6 +200,7 @@ func Default() Config {
 	c.Ban.Memory = Duration{30 * 24 * time.Hour}
 	c.Ban.Crowd = 3
 	c.Ban.CrowdWindow = Duration{24 * time.Hour}
+	c.Ban.CDN = ban.DefaultCDN
 	c.Store.Events = Duration{14 * 24 * time.Hour}
 	c.Store.Profiles = Duration{90 * 24 * time.Hour}
 	c.Store.Rollups = Duration{365 * 24 * time.Hour}
@@ -231,6 +237,11 @@ func (c Config) Validate() error {
 	for _, s := range c.Allow.CIDRs {
 		if _, err := allow.ParsePrefix(s); err != nil {
 			return err
+		}
+	}
+	for _, s := range c.Ban.CDN {
+		if _, err := netip.ParsePrefix(s); err != nil {
+			return fmt.Errorf("ban.cdn: %q — не сеть", s)
 		}
 	}
 	t := c.Score.Thresholds
@@ -305,7 +316,7 @@ func (c Config) validateBridge() error {
 			return fmt.Errorf("bridge.peers %s: tunnel — адрес на петле, например 127.0.0.1:8792", p.Name)
 		}
 		if !strings.HasPrefix(b.PanelURL, "https://") || strings.Count(b.NodeHost, "%d") != 1 {
-			return fmt.Errorf("bridge: для панелей вторых серверов нужны panel_url (https://…) и node_host с %%d, например aegis-%%d.tsoy.in")
+			return fmt.Errorf("bridge: для панелей вторых серверов нужны panel_url (https://…) и node_host с %%d, например aegis-%%d.example.com")
 		}
 	}
 	for _, p := range b.Peers {

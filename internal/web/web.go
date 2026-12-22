@@ -547,6 +547,7 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, dat
 	data["Page"] = name
 	data["Sec"], data["Tabs"] = s.nav(name)
 	data["Version"] = Version
+	data["Fault"] = s.E.Shield().Err // v0.8.3: включена, но не работает
 	data["Observe"] = !s.E.Enforcing() && !s.E.Paused()
 	data["Paused"] = s.E.Paused()
 	if ss := s.session(r); ss.Sub != "" {
@@ -867,6 +868,13 @@ func (s *Server) healthRows(now time.Time) []hrow {
 		files = len((&sensorpkg.Web{Globs: cfg.Web.Logs, Exclude: cfg.Web.Exclude, SiteFrom: re}).Files())
 	}
 	sensor("Датчик сайтов", event.SourceWeb, 15*time.Minute, fmt.Sprintf("читает логов: %d", files))
+	if li := s.E.Lines(); li.OK+li.Bad > 0 {
+		d := ""
+		if li.Bad > 0 {
+			d = "последняя " + ago(li.At) + ", " + li.Site + ": " + li.Line
+		}
+		add("Разбор логов сайтов", fmt.Sprintf("за час не разобрано строк: %d из %d", li.Bad, li.OK+li.Bad), d, li.Alarm())
+	}
 	if len(cfg.API.Sites) > 0 {
 		i := s.E.Sensor(event.SourceApp)
 		v := "сайты ещё ничего не присылали"
@@ -900,7 +908,26 @@ func (s *Server) healthRows(now time.Time) []hrow {
 	} else if s.E.Paused() {
 		mode = "аварийная пауза"
 	}
-	add("Фаервол", mode, fmt.Sprintf("действующих банов: %d; белый список: %d сетей", s.E.ActiveBans(), len(s.E.Allow.Prefixes())), s.E.Paused())
+	fwD, fwBad := fmt.Sprintf("действующих банов: %d; белый список: %d сетей", s.E.ActiveBans(), len(s.E.Allow.Prefixes())), s.E.Paused()
+	// v0.8.3: не только намерение, но и настоящая таблица nft.
+	if sh := s.E.Shield(); sh.Err != "" {
+		mode, fwBad = "баны не действуют: "+sh.Err, true
+	} else if s.E.Enforcing() {
+		if !sh.Checked.IsZero() {
+			fwD += "; таблица сверена " + ago(sh.Checked)
+		}
+		if sh.Restored > 0 {
+			fwD += fmt.Sprintf("; восстановлена %s (%s), всего раз с запуска: %d", ago(sh.RestoredAt), sh.Why, sh.Restored)
+			fwBad = fwBad || now.Sub(sh.RestoredAt) < 24*time.Hour
+			if fwBad {
+				mode += ", но таблицу сбрасывали"
+			}
+		}
+	}
+	add("Фаервол", mode, fwD, fwBad)
+	if n := s.E.Spared(); n > 0 {
+		add("Адреса CDN", fmt.Sprintf("набрали на бан за сутки: %d, не забанены", n), "за таким адресом все, кто пришёл через CDN; чтобы видеть настоящих нарушителей, настройте в nginx real_ip", true)
+	}
 
 	sso := "не настроен"
 	if s.SSO.Enabled() {
@@ -1272,7 +1299,14 @@ func (s *Server) apiStatus(w http.ResponseWriter, r *http.Request) {
 		mode += " (аварийная пауза)"
 	}
 	fails, ips := s.S.Count("ssh", "ssh_fail", time.Now().Add(-24*time.Hour))
+	fw := "ok"
+	if sh := s.E.Shield(); sh.Err != "" {
+		fw = sh.Err
+	} else if !s.E.Enforcing() {
+		fw = "off"
+	}
 	writeJSON(w, 200, map[string]any{
+		"firewall": fw, "unparsed_1h": s.E.Lines().Bad,
 		"version": Version, "mode": mode, "enforcing": s.E.Enforcing(), "started": s.E.Started,
 		"events": s.E.Events.Load(), "tracked_ips": s.E.Tracked(), "active_bans": s.E.ActiveBans(),
 		"ssh_fail_24h": fails, "ssh_fail_ips_24h": ips, "allow": prefixes(s.E.Allow.Prefixes()),

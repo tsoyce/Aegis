@@ -50,15 +50,17 @@ func TestVerify(t *testing.T) {
 		ptr: map[string][]string{
 			"192.0.2.10": {"crawl-192-0-2-10.googlebot.com."},
 			"192.0.2.11": {"crawl.googlebot.com.evil.example."},
-			"192.0.2.12": {"crawl-x.googlebot.com."}, // PTR подделан, A не сходится
+			"192.0.2.12": {"crawl-x.googlebot.com."},               // PTR подделан, A не сходится
+			"192.0.2.14": {"14.2.0.192.bc.googleusercontent.com."}, // v0.8.3: чужая машина в Google Cloud
 		},
 		a: map[string][]string{
-			"crawl-192-0-2-10.googlebot.com": {"192.0.2.10"},
-			"crawl-x.googlebot.com":          {"192.0.2.99"},
+			"crawl-192-0-2-10.googlebot.com":      {"192.0.2.10"},
+			"crawl-x.googlebot.com":               {"192.0.2.99"},
+			"14.2.0.192.bc.googleusercontent.com": {"192.0.2.14"},
 		},
 	}
 	g := Identify("Googlebot/2.1")
-	want := map[string]Verdict{"192.0.2.10": Genuine, "192.0.2.11": Fake, "192.0.2.12": Fake, "192.0.2.13": Fake}
+	want := map[string]Verdict{"192.0.2.10": Genuine, "192.0.2.11": Fake, "192.0.2.12": Fake, "192.0.2.13": Fake, "192.0.2.14": Fake}
 	for ip, w := range want {
 		if got, _ := v.Check(context.Background(), g, netip.MustParseAddr(ip)); got != w {
 			t.Errorf("%s: %v, ждали %v", ip, got, w)

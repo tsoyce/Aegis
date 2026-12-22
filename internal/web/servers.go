@@ -94,6 +94,12 @@ func (s *Server) Snapshot() bridge.Snapshot {
 		sensor("Сайты", event.SourceWeb, 15*time.Minute)
 	}
 
+	// v0.8.3: таблица блокировок — тоже датчик: в снимке второго сервера
+	// видно, что защита включена, но не действует.
+	if sh := s.E.Shield(); sh.Err != "" {
+		snap.Sensors = append(snap.Sensors, bridge.Sensor{Name: "фаервола", Last: sh.Checked, Err: sh.Err, Bad: true})
+	}
+
 	if active, err := s.S.Bans(now, true, 100000); err == nil {
 		for _, b := range active {
 			if b.Applied {

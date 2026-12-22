@@ -26,6 +26,7 @@ func setupLearn(t *testing.T, mod func(*config.Config)) *Server {
 	cfg.Bridge.Name = "main"
 	cfg.Learn.Enabled = true
 	cfg.Learn.MaxStep = 100
+	cfg.Learn.GuardMin = 0
 	if mod != nil {
 		mod(&cfg)
 	}

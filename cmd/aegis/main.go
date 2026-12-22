@@ -296,7 +296,7 @@ func run(cfg config.Config) {
 	if err != nil {
 		log.Fatalf("web.site_from: %v", err)
 	}
-	ws := &sensor.Web{Globs: cfg.Web.Logs, Exclude: cfg.Web.Exclude, SiteFrom: re}
+	ws := &sensor.Web{Globs: cfg.Web.Logs, Exclude: cfg.Web.Exclude, SiteFrom: re, OnBad: e.BadLine}
 	go ws.Run(ctx, e.In)
 
 	srv, err := web.New(e)

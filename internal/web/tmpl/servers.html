@@ -22,7 +22,7 @@
     <div{{if gt (usedpct .MemTotal .MemAvail) 85}} class="hi"{{end}}><span>память</span><i><b style="--w:{{usedpct .MemTotal .MemAvail}}%"></b></i><span>{{usedpct .MemTotal .MemAvail}}%</span></div>
     <div{{if gt (usedpct .DiskTotal .DiskFree) 85}} class="hi"{{end}}><span>диск</span><i><b style="--w:{{usedpct .DiskTotal .DiskFree}}%"></b></i><span>{{usedpct .DiskTotal .DiskFree}}%</span></div>
   </div>
-  {{range .Sensors}}{{if .Bad}}<p class="banner">{{template "i" "alert"}}<span>Датчик {{.Name}}: {{if .Last.IsZero}}событий не было{{else}}тишина с {{date .Last}}{{end}}</span></p>{{end}}{{end}}
+  {{range .Sensors}}{{if .Bad}}<p class="banner">{{template "i" "alert"}}<span>Датчик {{.Name}}: {{if and .Err (not .Restarts)}}{{.Err}}{{else if .Last.IsZero}}событий не было{{else}}тишина с {{date .Last}}{{end}}</span></p>{{end}}{{end}}
   {{end}}
 </a>
 {{end}}
