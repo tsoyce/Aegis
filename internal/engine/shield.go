@@ -30,6 +30,7 @@ type shield struct {
 	at       time.Time // последнего восстановления
 	healed   time.Time // последней попытки из banIP
 	alerted  time.Time
+	forward  string // v0.8.4: почему баны не действуют на контейнеры
 }
 
 // ShieldInfo — состояние таблицы блокировок для панели.
@@ -39,6 +40,7 @@ type ShieldInfo struct {
 	Restored   int    // сколько раз восстанавливали с запуска
 	Why        string
 	RestoredAt time.Time
+	Forward    string // v0.8.4: не пусто — баны не действуют на контейнеры, и почему
 }
 
 func (e *Engine) Shield() ShieldInfo {
@@ -48,7 +50,7 @@ func (e *Engine) Shield() ShieldInfo {
 	s := &e.shield
 	i := ShieldInfo{Checked: s.checked, Restored: s.restored, Why: s.why, RestoredAt: s.at}
 	if e.Enforcing() {
-		i.Err = s.err
+		i.Err, i.Forward = s.err, s.forward
 	}
 	return i
 }
@@ -108,6 +110,14 @@ func (e *Engine) applyFW(now time.Time) error {
 		e.shield.err = err.Error()
 	} else {
 		e.shield.err, e.shield.fails, e.shield.checked = "", 0, now
+	}
+	if f, ok := e.Banner.FW.(interface{ ForwardErr() string }); ok {
+		if s := f.ForwardErr(); s != e.shield.forward {
+			e.shield.forward = s
+			if s != "" {
+				log.Printf("баны не действуют на контейнеры: %s", s)
+			}
+		}
 	}
 	e.mu.Unlock()
 	return err

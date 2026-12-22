@@ -16,7 +16,7 @@
 </div>
 <div class="card">
   <div class="ch"><h2>В списке</h2><span class="chip">{{len .Rows}}</span></div>
-  <div class="list">{{range .Rows}}<div class="li"><span class="ip">{{.CIDR}}</span><span class="mute small grow">{{.Note}}</span></div>{{else}}<p class="empty">Пусто.</p>{{end}}</div>
-  <p class="note" style="margin-top:12px">Записи с подписью «из конфига» живут в <code>/etc/aegis/aegis.toml</code>. Убрать запись из панели пока нельзя.</p>
+  <div class="list">{{range .Rows}}<div class="li"><span class="ip">{{.CIDR}}</span><span class="mute small grow">{{.Note}}</span>{{if .Can}}<form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="do" value="remove"><input type="hidden" name="cidr" value="{{.CIDR}}"><button class="btn sm" aria-label="Убрать {{.CIDR}}">Убрать</button></form>{{end}}</div>{{else}}<p class="empty">Пусто.</p>{{end}}</div>
+  <p class="note" style="margin-top:12px">Кнопка «Убрать» есть у записей, добавленных из панели или командой. Записи с подписью «конфиг» меняются в <code>/etc/aegis/aegis.toml</code>, общие — на основном сервере.</p>
 </div>
 {{end}}

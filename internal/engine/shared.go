@@ -6,6 +6,7 @@ package engine
 import (
 	"time"
 
+	"github.com/tsoyce/aegis/internal/allow"
 	"github.com/tsoyce/aegis/internal/score"
 )
 
@@ -22,7 +23,7 @@ func (e *Engine) SetScoring(t score.Thresholds, w score.Weights, halfLife time.D
 
 // SetSharedAllow заменяет общий белый список. Свои записи сервера остаются.
 func (e *Engine) SetSharedAllow(cidrs []string) error {
-	if err := e.Allow.SetGroup(SharedNote, cidrs); err != nil {
+	if err := e.Allow.SetGroup(allow.Main, SharedNote, cidrs); err != nil {
 		return err
 	}
 	if e.Enforcing() {

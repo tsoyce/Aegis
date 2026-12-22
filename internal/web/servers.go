@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tsoyce/aegis/internal/allow"
 	"github.com/tsoyce/aegis/internal/bridge"
 	"github.com/tsoyce/aegis/internal/event"
 	"github.com/tsoyce/aegis/internal/fail2ban"
@@ -330,7 +331,7 @@ func (s *Server) serverCmd(w http.ResponseWriter, r *http.Request) {
 			back("Расширять белый список другого сервера можно только с доверенного места")
 			return
 		}
-		if _, err := allowParse(arg); err != nil {
+		if _, err := allow.ParseNarrow(arg); err != nil {
 			back(err.Error())
 			return
 		}
@@ -418,7 +419,7 @@ func (s *Server) execCommand(c bridge.Command) (string, error) {
 		s.E.Audit(who, "unban", c.Arg, "из основной панели")
 		return "Бан снят", nil
 	case "allow":
-		if _, err := allowParse(c.Arg); err != nil {
+		if _, err := allow.ParseNarrow(c.Arg); err != nil {
 			return "", err
 		}
 		if err := s.E.AddAllow(c.Arg, "из основной панели: "+c.By); err != nil {
@@ -436,23 +437,6 @@ func banText(applied bool) string {
 		return "Забанен"
 	}
 	return "Записан бан (защита отключена — только наблюдение)"
-}
-
-// allowParse — адрес или сеть для белого списка: не шире /16 (IPv6 — /32),
-// чтобы опечатка не открыла полмира.
-func allowParse(v string) (netip.Prefix, error) {
-	if a, err := netip.ParseAddr(v); err == nil {
-		a = a.Unmap()
-		return netip.PrefixFrom(a, a.BitLen()), nil
-	}
-	p, err := netip.ParsePrefix(v)
-	if err != nil {
-		return p, fmt.Errorf("нужен адрес или сеть")
-	}
-	if (p.Addr().Is4() && p.Bits() < 16) || (p.Addr().Is6() && p.Bits() < 32) {
-		return p, fmt.Errorf("в белый список — не шире /16 (IPv6 — /32)")
-	}
-	return p.Masked(), nil
 }
 
 // exchangeIntel — v0.7 «Общий опыт»: улики сервера name (снимок уже

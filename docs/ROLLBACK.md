@@ -10,6 +10,7 @@
 | Правила ботов в nginx (`aegis nginx-enable`) | юниты `aegis-nginx.path/.service`, файл `/etc/nginx/conf.d/aegis-bots.conf` и каталог `/etc/nginx/aegis` | экран «Боты»: «действует на N из M сайтов»; `nginx -t` | `aegis nginx-off` — убирает файлы, проверяет `nginx -t`, перезагружает nginx. Вручную: удалить оба пути и `nginx -s reload` |
 | Гео (`[geo] enabled = true`) | базы в `/var/lib/aegis/geo` | «Здоровье» → «Страна и сеть» | `enabled = false`, `systemctl restart aegis`; удалить каталог |
 | Опыт (`[learn] enabled = true`, v0.5) | таблицы `learn_*` в базе; ночной пересчёт в `sleep_at`. Счёт и баны не меняются (тень) | `aegis learn status`; карточка адреса — блок «Опыт» | `enabled = false`, `systemctl restart aegis`; таблицы можно оставить |
+| Баны для контейнеров (`[ban] forward`, v0.8.4, включено сразу) | в таблице `inet aegis` появляется цепочка `forward` | `aegis status` → `"containers": "ok"`; контейнеры и VPN открываются | `forward = false`, `systemctl restart aegis` |
 | Забанили не того | — | карточка адреса в панели | `aegis unban IP`, `aegis allow IP` |
 
 ## Если панель не открывается (замок, v0.4)

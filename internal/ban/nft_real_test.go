@@ -104,7 +104,16 @@ func TestNFTMissingReal(t *testing.T) {
 	want("не хватает банов: 1 из")
 	setup()
 	nft("flush", "chain", "inet", "aegis", "input")
-	want("нет правила")
+	want("цепочке input нет правила")
+	setup()
+	nft("flush", "chain", "inet", "aegis", "forward")
+	want("цепочке forward нет правила")
+	setup()
+	nft("delete", "chain", "inet", "aegis", "forward")
+	want("нет цепочки forward")
+	n.Forward = false
+	setup() // выключено в конфиге — и не ждём её
+	n.Forward = true
 	setup()
 	ip := netip.MustParseAddr("192.0.1.1")
 	if err := n.Ban(ip, 48*time.Hour); err != nil {

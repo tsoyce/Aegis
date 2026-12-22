@@ -65,6 +65,9 @@ func (s *Server) settingsFor(name string) *bridge.Settings {
 	return &st
 }
 
+// sharedWho — чьё решение: пришло с основного сервера.
+const sharedWho = "основной сервер"
+
 // applyShared — второй сервер применяет настройки основной.
 func (s *Server) applyShared(st bridge.Settings) error {
 	steps := make([]time.Duration, 0, len(st.BanSteps))
@@ -88,11 +91,24 @@ func (s *Server) applyShared(st bridge.Settings) error {
 		local[r.Path] = r.State
 	}
 	var errs []string
+	// v0.8.4: правило, забытое на основном, забывается и здесь. Решения,
+	// принятые на этом сервере руками, не трогаем.
+	keep := map[string]bool{}
+	for _, r := range st.Rules {
+		keep[r.Path] = true
+	}
+	for _, r := range s.E.RulePaths() {
+		if r.Who == sharedWho && !keep[r.Path] {
+			if err := s.E.DecideRule(r.Path, "", sharedWho); err != nil {
+				errs = append(errs, err.Error())
+			}
+		}
+	}
 	for _, r := range st.Rules {
 		if local[r.Path] == r.State {
 			continue
 		}
-		if err := s.E.DecideRule(r.Path, r.State, "основной сервер"); err != nil {
+		if err := s.E.DecideRule(r.Path, r.State, sharedWho); err != nil {
 			errs = append(errs, err.Error())
 		}
 	}
