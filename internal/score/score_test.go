@@ -225,3 +225,42 @@ func TestExactScannerRule(t *testing.T) {
 		}
 	}
 }
+
+// v0.8.3: шаблоны ищутся в пути, а не в запросе после «?».
+func TestScannerPathOnly(t *testing.T) {
+	s := New()
+	cases := []struct {
+		path   string
+		status int
+		want   bool
+	}{
+		{"/search?q=/.env", 200, false}, {"/search?q=/phpmyadmin", 404, false}, {"/p#/.git/config", 404, false},
+		{"/.env?x=1", 200, true}, {"/%2eenv", 404, true}, {"/%2E%67it/config", 404, true}, {"/a%zz/.env", 404, true},
+		{"/app/.env", 404, true},
+	}
+	for _, c := range cases {
+		if got := s.scannerHit(c.path, c.status) != ""; got != c.want {
+			t.Errorf("%s %d: %v, ждали %v", c.path, c.status, got, c.want)
+		}
+	}
+}
+
+// v0.8.3: подтверждённому поисковику пути сканеров простительны, перебор — нет.
+func TestGenuineBotScanPaths(t *testing.T) {
+	s := New()
+	ip := netip.MustParseAddr("192.0.2.40")
+	s.Observe(web(ip.String(), "/.env", 404, "Googlebot/2.1", t0)) // до ответа DNS
+	s.GenuineBot(ip, t0)
+	var st *State
+	for i := 0; i < 5; i++ {
+		st = s.Observe(web(ip.String(), "/.git/config", 404, "Googlebot/2.1", t0))
+	}
+	if sc := s.Score(st, t0); sc != 0 {
+		t.Fatalf("поисковик наказан за чужие ссылки: %.0f", sc)
+	}
+	ev := web(ip.String(), "/xmlrpc.php", 200, "Googlebot/2.1", t0)
+	ev.Verb = "POST"
+	if st = s.Observe(ev); s.Score(st, t0) == 0 {
+		t.Fatal("перебор паролей простили")
+	}
+}

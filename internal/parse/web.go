@@ -39,18 +39,11 @@ func Web(line, site string) (event.Event, bool) {
 	}
 	ev.IP = ip.Unmap()
 
-	// Время в квадратных скобках.
-	i := strings.IndexByte(rest, '[')
-	j := strings.IndexByte(rest, ']')
-	if i < 0 || j < i {
+	t, rest, ok := clfDate(rest)
+	if !ok {
 		return ev, false
 	}
-	if t, err := time.Parse(clfTime, rest[i+1:j]); err == nil {
-		ev.Time = t
-	} else {
-		return ev, false
-	}
-	rest = rest[j+1:]
+	ev.Time = t
 
 	req, rest, ok := quoted(rest)
 	if !ok {
@@ -80,6 +73,36 @@ func Web(line, site string) (event.Event, bool) {
 		}
 	}
 	return ev, true
+}
+
+// clfDate находит «[дата]» и возвращает остаток строки после неё.
+//
+// v0.8.3: поля до даты — ident и имя из Basic-авторизации — присылает
+// посетитель, и скобки в них бывают любые. Поэтому берётся последняя
+// настоящая дата перед кавычкой запроса: кавычку в имени nginx и Apache
+// экранируют, и подделать это место именем нельзя.
+func clfDate(s string) (time.Time, string, bool) {
+	head := s
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' {
+			i++
+			continue
+		}
+		if s[i] == '"' {
+			head = s[:i]
+			break
+		}
+	}
+	for i := strings.LastIndexByte(head, '['); i >= 0; i = strings.LastIndexByte(head[:i], '[') {
+		j := i + 1 + len(clfTime)
+		if j >= len(head) || head[j] != ']' {
+			continue
+		}
+		if t, err := time.Parse(clfTime, head[i+1:j]); err == nil {
+			return t, s[j+1:], true
+		}
+	}
+	return time.Time{}, s, false
 }
 
 // quoted читает первое поле в кавычках с учётом \" внутри.

@@ -26,13 +26,7 @@ import (
 // SSHJournald читает sshd из journald. follow=false с since — разовый
 // проход для отчёта.
 func SSHJournald(ctx context.Context, follow bool, since time.Time, out chan<- event.Event) error {
-	args := []string{"-o", "json", "--no-pager", "-t", "sshd", "-t", "sshd-session"}
-	if follow {
-		args = append(args, "-f", "-n", "0")
-	} else {
-		args = append(args, "--since", since.Format("2006-01-02 15:04:05"))
-	}
-	cmd := exec.CommandContext(ctx, "journalctl", args...)
+	cmd := exec.CommandContext(ctx, "journalctl", journalArgs(follow, since)...)
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -45,6 +39,19 @@ func SSHJournald(ctx context.Context, follow bool, since time.Time, out chan<- e
 	return err
 }
 
+// journalArgs — что просить у journalctl. v0.8.3: метку «sshd» может
+// поставить любой процесс сервера (logger -t sshd), а _UID записывает сам
+// journald — берём только строки root.
+func journalArgs(follow bool, since time.Time) []string {
+	args := []string{"-o", "json", "--no-pager", "-t", "sshd", "-t", "sshd-session"}
+	if follow {
+		args = append(args, "-f", "-n", "0")
+	} else {
+		args = append(args, "--since", since.Format("2006-01-02 15:04:05"))
+	}
+	return append(args, "_UID=0")
+}
+
 // ReadJournalJSON разбирает вывод `journalctl -o json`.
 func ReadJournalJSON(ctx context.Context, r io.Reader, out chan<- event.Event) error {
 	sc := bufio.NewScanner(r)
@@ -53,8 +60,12 @@ func ReadJournalJSON(ctx context.Context, r io.Reader, out chan<- event.Event) e
 		var j struct {
 			Msg json.RawMessage `json:"MESSAGE"`
 			TS  string          `json:"__REALTIME_TIMESTAMP"`
+			UID string          `json:"_UID"`
 		}
 		if json.Unmarshal(sc.Bytes(), &j) != nil {
+			continue
+		}
+		if j.UID != "" && j.UID != "0" {
 			continue
 		}
 		msg := journalString(j.Msg)
@@ -90,21 +101,15 @@ func journalString(raw json.RawMessage) string {
 // SyslogLine разбирает строку /var/log/auth.log или /var/log/secure:
 // «Dec 15 20:22:43 host sshd[123]: сообщение».
 func SyslogLine(line string, now time.Time) (event.Event, bool) {
-	i := strings.Index(line, " sshd[")
-	if i < 0 {
-		i = strings.Index(line, " sshd-session[")
-	}
-	if i < 0 || len(line) < 15 {
-		return event.Event{}, false
-	}
-	j := strings.Index(line[i:], "]: ")
-	if j < 0 {
+	if len(line) < 16 {
 		return event.Event{}, false
 	}
 	t, err := time.ParseInLocation("Jan _2 15:04:05", line[:15], time.Local)
+	rest := line[15:]
 	if err != nil {
 		// RFC 3339 в начале строки (rsyslog с высокой точностью).
-		f, _, _ := strings.Cut(line, " ")
+		var f string
+		f, rest, _ = strings.Cut(line, " ")
 		if t, err = time.Parse(time.RFC3339Nano, f); err != nil {
 			return event.Event{}, false
 		}
@@ -114,7 +119,17 @@ func SyslogLine(line string, now time.Time) (event.Event, bool) {
 			t = t.AddDate(-1, 0, 0)
 		}
 	}
-	return parse.SSHD(t, line[i+j+3:])
+	// v0.8.3: метка — строго второе поле после времени. Искать « sshd[» по
+	// всей строке нельзя: так её подделает имя в записи другой программы.
+	_, rest, _ = strings.Cut(strings.TrimPrefix(rest, " "), " ")
+	if !strings.HasPrefix(rest, "sshd[") && !strings.HasPrefix(rest, "sshd-session[") {
+		return event.Event{}, false
+	}
+	_, msg, ok := strings.Cut(rest, "]: ")
+	if !ok {
+		return event.Event{}, false
+	}
+	return parse.SSHD(t, msg)
 }
 
 // SSHFile читает sshd из файла syslog.
@@ -147,6 +162,9 @@ type Web struct {
 	Exclude  []string
 	SiteFrom *regexp.Regexp
 	Rescan   time.Duration
+	// OnBad — v0.8.3: строка, которую разобрать не удалось. Молча
+	// пропущенная строка — это невидимый посетитель.
+	OnBad func(site, line string)
 
 	mu      sync.Mutex
 	watched map[string]bool
@@ -238,7 +256,15 @@ func (w *Web) follow(ctx context.Context, path string, fromStart bool, out chan<
 			case <-ctx.Done():
 				return
 			}
+		} else {
+			w.bad(site, l)
 		}
+	}
+}
+
+func (w *Web) bad(site, line string) {
+	if w.OnBad != nil && strings.TrimSpace(line) != "" {
+		w.OnBad(site, line)
 	}
 }
 
@@ -269,6 +295,9 @@ func (w *Web) ReadAll(ctx context.Context, since time.Time, withRotated bool, ou
 			sc.Buffer(make([]byte, 64<<10), 1<<20)
 			for sc.Scan() {
 				ev, ok := parse.Web(sc.Text(), site)
+				if !ok {
+					w.bad(site, sc.Text())
+				}
 				if !ok || ev.Time.Before(since) {
 					continue
 				}

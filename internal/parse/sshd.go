@@ -17,6 +17,7 @@ import (
 func SSHD(t time.Time, msg string) (event.Event, bool) {
 	ev := event.Event{Time: t, Source: event.SourceSSH}
 	var rest string
+	addr := fromAddr
 	switch {
 	case cut(msg, "Failed password for invalid user ", &rest):
 		ev.Kind, ev.Method = event.SSHFail, "password"
@@ -35,7 +36,13 @@ func SSHD(t time.Time, msg string) (event.Event, bool) {
 			return ev, false
 		}
 		ev.Kind, ev.Method = event.SSHAccepted, m
-		ev.User, rest = userFrom(r)
+		// Войти можно только под существующим именем, а в нём « from » не
+		// бывает — зато хвост с меткой сертификата может содержать что угодно.
+		u, r, ok := strings.Cut(r, " from ")
+		if !ok {
+			return ev, false
+		}
+		ev.User, rest = u, "from "+r
 		if i := strings.Index(rest, " SHA256:"); i >= 0 {
 			ev.Key = strings.Fields(rest[i+1:])[0]
 		}
@@ -50,11 +57,16 @@ func SSHD(t time.Time, msg string) (event.Event, bool) {
 			return ev, false
 		}
 		ev.Kind = event.SSHPreauth
-		rest = msg
+		rest, addr = msg, lastAddr
+		// Здесь после адреса идут алгоритмы или мусор, присланные клиентом,
+		// — адрес стоит сразу за началом фразы.
+		if cut(msg, "Unable to negotiate with ", &rest) || cut(msg, "banner exchange: Connection from ", &rest) {
+			rest, addr = "from "+rest, fromAddr
+		}
 	default:
 		return ev, false
 	}
-	ip, ok := firstIP(rest)
+	ip, ok := addr(rest)
 	if !ok {
 		return ev, false
 	}
@@ -80,13 +92,34 @@ func userFrom(s string) (string, string) {
 	return s[:i], s[i+1:]
 }
 
-// firstIP — первое слово, которое разбирается как IP-адрес.
-func firstIP(s string) (netip.Addr, bool) {
-	for _, f := range strings.Fields(s) {
-		f = strings.TrimRight(f, ":,")
-		if a, err := netip.ParseAddr(f); err == nil {
-			return a.Unmap(), true
-		}
+// fromAddr — адрес сразу после «from»: «from 192.0.2.1 port 22 ssh2».
+func fromAddr(s string) (netip.Addr, bool) {
+	f := strings.Fields(s)
+	if len(f) < 2 || f[0] != "from" {
+		return netip.Addr{}, false
+	}
+	return parseAddr(f[1])
+}
+
+// lastAddr — адрес перед последним «port N» строки «Connection closed by
+// invalid user ИМЯ 192.0.2.1 port 22 [preauth]».
+//
+// v0.8.3: имя присылает клиент, и оно само может выглядеть как адрес: первое
+// подходящее слово приписало бы баллы чужому адресу. Хвост строки sshd
+// пишет сам.
+func lastAddr(s string) (netip.Addr, bool) {
+	f := strings.Fields(strings.TrimSuffix(s, "[preauth]"))
+	n := len(f)
+	if n >= 3 && f[n-2] == "port" {
+		return parseAddr(f[n-3])
+	}
+	if n >= 1 { // старый sshd порт не пишет
+		return parseAddr(f[n-1])
 	}
 	return netip.Addr{}, false
+}
+
+func parseAddr(s string) (netip.Addr, bool) {
+	a, err := netip.ParseAddr(strings.TrimRight(s, ":,"))
+	return a.Unmap(), err == nil
 }

@@ -82,7 +82,15 @@ func Run(ctx context.Context, cfg config.Config, o Options, w io.Writer) error {
 			}
 			ws := &sensor.Web{Globs: cfg.Web.Logs, Exclude: cfg.Web.Exclude, SiteFrom: re}
 			fmt.Fprintf(w, "Файлов логов сайтов: %d\n", len(ws.Files()))
+			bad, sample := 0, ""
+			ws.OnBad = func(site, line string) {
+				bad++
+				sample = site + ": " + line
+			}
 			ws.ReadAll(ctx, since, true, ch)
+			if bad > 0 {
+				fmt.Fprintf(w, "Не разобрано строк: %d, например %s\n", bad, clip(sample, 160))
+			}
 		}
 		close(ch)
 		<-done

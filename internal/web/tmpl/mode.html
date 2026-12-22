@@ -1,10 +1,10 @@
 {{define "content"}}
 <header class="ph"><div><h1>Режим</h1><p class="sub">Включение защиты этого сервера. Наблюдение идёт всегда, а здесь решается, попадают ли нарушители в фаервол.</p></div></header>
 {{with .Msg}}<p class="banner ok">{{template "i" "check"}}<span>{{.}}</span></p>{{end}}
-<div class="card shield {{if .Paused}}paused{{else if .Enforcing}}on{{else}}off{{end}}">
+<div class="card shield {{if or .Paused .Fault}}paused{{else if .Enforcing}}on{{else}}off{{end}}">
   <div class="state">
     <span class="badge">{{if .Enforcing}}{{template "i" "shield"}}{{else}}{{template "i" "shield-off"}}{{end}}</span>
-    <div><span class="v">{{if .Enforcing}}Защита включена{{else if .Paused}}Аварийная пауза{{else}}Защита отключена{{end}}</span>
+    <div><span class="v">{{if .Fault}}Защита не работает{{else if .Enforcing}}Защита включена{{else if .Paused}}Аварийная пауза{{else}}Защита отключена{{end}}</span>
     <p class="mute">{{if .Enforcing}}Нарушители попадают в фаервол, и с каждым новым баном срок растёт.{{else}}Aegis видит всех посетителей и записывает, кого забанил бы, но в фаервол никого не добавляет.{{end}}</p></div>
   </div>
   {{if .Paused}}

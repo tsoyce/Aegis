@@ -46,10 +46,19 @@ type Engine struct {
 	In   chan event.Event
 	Feed *Feed
 
-	mu        sync.Mutex // Scorer, banned, bannedNet, crowd
+	// fwMu — v0.8.3: фаервол и карты банов меняются вместе. Без него сверка
+	// таблицы пересоздала бы её по снимку, в котором нет только что
+	// поставленного бана. Берётся раньше mu.
+	fwMu   sync.Mutex
+	shield shield
+	lines  lineStats
+
+	mu        sync.Mutex // Scorer, banned, bannedNet, crowd, netSkip, spared
 	banned    map[netip.Addr]time.Time
 	bannedNet map[netip.Prefix]time.Time
 	crowd     map[netip.Prefix]map[netip.Addr]time.Time
+	netSkip   map[netip.Prefix]time.Time // подсеть банить нельзя — не пробовать до
+	spared    map[netip.Addr]time.Time   // адреса CDN, которых не забанили
 	verify    chan verifyJob
 	verified  chan verifyResult
 	pending   map[netip.Addr]bool
@@ -106,7 +115,8 @@ func New(cfg config.Config, st *store.Store, fw ban.Firewall) (*Engine, error) {
 		Cfg: cfg, Scorer: sc, Allow: al, Store: st, Verifier: bots.NewVerifier(), Policy: pol,
 		Now: time.Now, In: make(chan event.Event, 8192), Feed: NewFeed(),
 		banned: map[netip.Addr]time.Time{}, bannedNet: map[netip.Prefix]time.Time{},
-		crowd: map[netip.Prefix]map[netip.Addr]time.Time{}, verify: make(chan verifyJob, 256),
+		crowd:   map[netip.Prefix]map[netip.Addr]time.Time{},
+		netSkip: map[netip.Prefix]time.Time{}, spared: map[netip.Addr]time.Time{}, verify: make(chan verifyJob, 256),
 		verified: make(chan verifyResult, 256), pending: map[netip.Addr]bool{},
 		roll: map[store.Rollup]int{}, dirty: map[netip.Addr]int{}, quiet: map[string]bool{},
 		Notify: &notify.Telegram{Token: cfg.Telegram.Token, ChatID: cfg.Telegram.ChatID, Every: cfg.Telegram.Every.Duration},
@@ -192,6 +202,11 @@ func New(cfg config.Config, st *store.Store, fw ban.Firewall) (*Engine, error) {
 	}
 	e.enforce.Store(cfg.Enforce())
 	e.Banner = &ban.Banner{Enforce: e.enforce.Load, FW: fw, Allow: al, Paused: e.Paused}
+	for _, c := range cfg.Ban.CDN {
+		if p, err := netip.ParsePrefix(c); err == nil {
+			e.Banner.CDN = append(e.Banner.CDN, p.Masked())
+		}
+	}
 	return e, nil
 }
 
@@ -233,6 +248,8 @@ func (e *Engine) SetMode(mode string) error {
 	if mode == "observe" {
 		e.enforce.Store(false)
 		if e.Banner.FW != nil {
+			e.fwMu.Lock()
+			defer e.fwMu.Unlock()
 			return e.Banner.FW.Teardown()
 		}
 		return nil
@@ -270,34 +287,9 @@ func (e *Engine) Setup() error {
 	if !e.Enforcing() {
 		return nil
 	}
-	if err := e.Banner.FW.Setup(e.Allow.Prefixes()); err != nil {
-		return err
-	}
-	e.mu.Lock()
-	restore := make(map[netip.Addr]time.Time, len(e.banned))
-	for ip, u := range e.banned {
-		restore[ip] = u
-	}
-	restoreNet := make(map[netip.Prefix]time.Time, len(e.bannedNet))
-	for p, u := range e.bannedNet {
-		restoreNet[p] = u
-	}
-	e.mu.Unlock()
-	for p, until := range restoreNet {
-		if ttl := until.Sub(now); ttl > time.Second {
-			if _, err := e.Banner.BanNet(p, ttl); err != nil {
-				log.Printf("восстановление бана %s: %v", p, err)
-			}
-		}
-	}
-	for ip, until := range restore {
-		if ttl := until.Sub(now); ttl > time.Second {
-			if _, err := e.Banner.Ban(ip, ttl); err != nil {
-				log.Printf("восстановление бана %s: %v", ip, err)
-			}
-		}
-	}
-	return nil
+	e.fwMu.Lock()
+	defer e.fwMu.Unlock()
+	return e.applyFW(now)
 }
 
 // Run — главный цикл до отмены ctx.
@@ -309,6 +301,7 @@ func (e *Engine) Run(ctx context.Context) {
 	go e.Notify.Run(ctx)
 	e.Hooks.Start(ctx)
 	go e.weeklyLoop(ctx)
+	go e.guardLoop(ctx)
 	flush := time.NewTicker(time.Second)
 	profiles := time.NewTicker(30 * time.Second)
 	hourly := time.NewTicker(time.Hour)
@@ -361,6 +354,11 @@ func (e *Engine) Handle(ev event.Event) {
 	e.Events.Add(1)
 	// Время поступления, а не время из лога: датчик жив, если что-то несёт.
 	e.sens.of(ev.Source).last.Store(time.Now().UnixMilli())
+	if ev.Source == event.SourceWeb {
+		e.lines.mu.Lock()
+		e.lines.add(time.Now(), 1, 0)
+		e.lines.mu.Unlock()
+	}
 	if !ev.IP.IsValid() {
 		return
 	}
@@ -383,24 +381,6 @@ func (e *Engine) Handle(ev event.Event) {
 	if ev.Kind == event.SSHAccepted {
 		e.login(ev, own)
 	}
-	// Опыт: детекторы в тени только считают «добавил бы»; v0.7 — детекторы
-	// в совете и бою добавляют live к счёту (не больше Cap: в одиночку не банит).
-	e.Learn.Observe(ev, own, sc)
-	var live float64
-	if st != nil {
-		if sc > 0 {
-			e.Learn.Attack(ev.IP, now) // v0.7: норма часа для «осады»
-		}
-		live = e.Learn.Live(ev.IP)
-	}
-	if st != nil && sc > 0 {
-		for _, k := range hardReasons {
-			if st.Has(k) {
-				e.Learn.Label(ev.IP, true, 1, "rule:"+k, now)
-			}
-		}
-	}
-
 	b := bots.Bot{}
 	if ev.Source == event.SourceWeb {
 		if st != nil {
@@ -412,7 +392,34 @@ func (e *Engine) Handle(ev event.Event) {
 			select {
 			case e.verify <- verifyJob{ev.IP, b}:
 				e.pending[ev.IP] = true
+				if st.Asked.IsZero() {
+					st.Asked = e.Now()
+				}
 			default: // очередь проверки полна — проверим при следующем запросе
+			}
+		}
+	}
+
+	// v0.8.3: назвавшегося поисковиком не судить по логам сайта, пока DNS не
+	// ответил (секунды): ни бана, ни метки «плохой». Настоящий попадает на
+	// /.env по чужой ссылке, самозванца ответ DNS забанит сам.
+	// Отсрочка одна на адрес и короткая: медленный или сломанный DNS — не
+	// защита от бана.
+	wait := ev.Source == event.SourceWeb && e.pending[ev.IP] && e.Now().Sub(st.Asked) < verdictWait
+	// Опыт: детекторы в тени только считают «добавил бы»; v0.7 — детекторы
+	// в совете и бою добавляют live к счёту (не больше Cap: в одиночку не банит).
+	e.Learn.Observe(ev, own, sc)
+	var live float64
+	if st != nil {
+		if sc > 0 {
+			e.Learn.Attack(ev.IP, now) // v0.7: норма часа для «осады»
+		}
+		live = e.Learn.Live(ev.IP)
+	}
+	if st != nil && sc > 0 && !wait {
+		for _, k := range hardReasons {
+			if st.Has(k) {
+				e.Learn.Label(ev.IP, true, 1, "rule:"+k, now)
 			}
 		}
 	}
@@ -423,12 +430,15 @@ func (e *Engine) Handle(ev event.Event) {
 	}
 	if st != nil {
 		e.dirty[ev.IP]++
-		if e.Scorer.Level(total) == score.Ban {
+		if e.Scorer.Level(total) == score.Ban && !wait {
 			e.decideLive(st, now, total, live)
 		}
 	}
 	e.record(ev, b, st, int(total+0.5))
 }
+
+// verdictWait — сколько ждать DNS о назвавшемся поисковиком.
+const verdictWait = 30 * time.Second
 
 // hardReasons — причины, которые сами по себе доказывают злой умысел:
 // метки «плохой» для опыта с силой 1.
@@ -500,6 +510,10 @@ func (e *Engine) decideLive(st *score.State, now time.Time, sc, live float64) {
 	if ok && until.After(now) {
 		return
 	}
+	if e.Banner.InCDN(ip) && e.Scorer.Level(e.Scorer.SSHScore(st, now)) != score.Ban {
+		e.spare(ip, sc)
+		return
+	}
 	prev := 0
 	if e.Store != nil {
 		prev = e.Store.BanCount(ip.String(), now.Add(-e.Policy.Memory))
@@ -517,13 +531,12 @@ func (e *Engine) decideLive(st *score.State, now time.Time, sc, live float64) {
 		parts = append(parts, fmt.Sprintf("опыт (+%.0f)", live))
 	}
 	reason := strings.Join(parts, "; ")
-	applied, err := e.Banner.Ban(ip, ttl)
+	applied, err := e.banIP(ip, ttl, now)
 	if err != nil {
 		log.Printf("бан %s: %v", ip, err)
 		return
 	}
 	e.mu.Lock()
-	e.banned[ip] = now.Add(ttl)
 	e.Scorer.Reset(ip)
 	e.mu.Unlock()
 	if e.Store != nil {
@@ -564,9 +577,9 @@ func (e *Engine) crowdAdd(ip netip.Addr, now time.Time) {
 		}
 		ips = append(ips, a.String())
 	}
-	until, banned := e.bannedNet[p]
+	busy := e.bannedNet[p].After(now) || e.netSkip[p].After(now)
 	e.mu.Unlock()
-	if len(ips) < n || (banned && until.After(now)) {
+	if len(ips) < n || busy {
 		return
 	}
 	sort.Strings(ips)
@@ -586,17 +599,17 @@ func (e *Engine) decideNet(p netip.Prefix, now time.Time, reason string) {
 		prev = e.Store.BanCount(p.String(), now.Add(-e.Policy.Memory))
 	}
 	ttl := e.Policy.Next(prev)
-	applied, err := e.Banner.BanNet(p, ttl)
-	e.mu.Lock()
+	applied, err := e.banNet(p, ttl, now)
 	if err != nil {
-		// Подсеть задевает свой адрес: не пытаться снова до конца окна.
-		e.bannedNet[p] = now.Add(e.Cfg.Ban.CrowdWindow.Duration)
-		e.mu.Unlock()
+		if e.Banner.NetError(p) != nil {
+			// Задевает свой адрес или CDN: не пытаться снова до конца окна.
+			e.mu.Lock()
+			e.netSkip[p] = now.Add(e.Cfg.Ban.CrowdWindow.Duration)
+			e.mu.Unlock()
+		}
 		log.Printf("бан подсети %s: %v", p, err)
 		return
 	}
-	e.bannedNet[p] = now.Add(ttl)
-	e.mu.Unlock()
 	if e.Store != nil {
 		e.Store.AddBan(store.Ban{IP: p.String(), At: now, Until: now.Add(ttl), Score: 100, Reason: reason, Applied: applied, By: "auto"})
 	}
@@ -647,14 +660,14 @@ func (e *Engine) applyVerdict(r verifyResult) {
 	switch r.v {
 	case bots.Genuine:
 		e.mu.Lock()
-		// v0.8.3: поисковик не ищет /.env и не перебирает пароли. Адрес, уже
+		// v0.8.3: поисковик не перебирает пароли. Адрес, уже
 		// пойманный на атаке или в бане, поисковиком не считаем, даже если
 		// DNS сошёлся: имя могло принадлежать чужой машине в том же облаке.
 		until, banned := e.banned[r.ip]
 		if (banned && until.After(now)) || e.Scorer.Attacked(r.ip, now) {
 			e.mu.Unlock()
 			log.Printf("боты: %s назвался %s, DNS %s сошёлся, но адрес атаковал — поисковиком не считаю", r.ip, r.bot.Name, r.host)
-			return
+			break // отложенное решение — ниже
 		}
 		e.Scorer.GenuineBot(r.ip, now)
 		e.mu.Unlock()
@@ -671,6 +684,26 @@ func (e *Engine) applyVerdict(r verifyResult) {
 		if e.Scorer.Level(sc) == score.Ban {
 			e.decide(st, now, sc)
 		}
+		return
+	}
+	// Решение, отложенное до ответа DNS: поисковику баллы сайтов сняты,
+	// а если DNS не ответил — счёт в силе.
+	if own, _ := e.Allow.Allowed(r.ip); own {
+		return
+	}
+	e.mu.Lock()
+	st := e.Scorer.Get(r.ip)
+	sc := 0.0
+	if st != nil {
+		sc = e.Scorer.Score(st, now)
+	}
+	e.mu.Unlock()
+	if st == nil || sc == 0 {
+		return
+	}
+	live := e.Learn.Live(r.ip)
+	if total := min(100, sc+live); e.Scorer.Level(total) == score.Ban {
+		e.decideLive(st, now, total, live)
 	}
 }
 
@@ -771,6 +804,16 @@ func (e *Engine) housekeep() {
 			delete(e.bannedNet, p)
 		}
 	}
+	for p, u := range e.netSkip {
+		if u.Before(now) {
+			delete(e.netSkip, p)
+		}
+	}
+	for ip, t := range e.spared {
+		if now.Sub(t) > 24*time.Hour {
+			delete(e.spared, ip)
+		}
+	}
 	for p, m := range e.crowd {
 		for a, t := range m {
 			if now.Sub(t) > e.Cfg.Ban.CrowdWindow.Duration {
@@ -842,13 +885,10 @@ func (e *Engine) ManualBan(ip netip.Addr, ttl time.Duration, note string) (bool,
 	if ttl <= 0 {
 		ttl = e.Policy.Next(e.Store.BanCount(ip.String(), now.Add(-e.Policy.Memory)))
 	}
-	applied, err := e.Banner.Ban(ip, ttl)
+	applied, err := e.banIP(ip, ttl, now)
 	if err != nil {
 		return false, err
 	}
-	e.mu.Lock()
-	e.banned[ip] = now.Add(ttl)
-	e.mu.Unlock()
 	e.Learn.Label(ip, true, 1, "manual", now)
 	if note == "" {
 		note = "вручную"
@@ -864,13 +904,10 @@ func (e *Engine) ManualBanNet(p netip.Prefix, ttl time.Duration, note string) (b
 	if ttl <= 0 {
 		ttl = e.Policy.Next(e.Store.BanCount(p.String(), now.Add(-e.Policy.Memory)))
 	}
-	applied, err := e.Banner.BanNet(p, ttl)
+	applied, err := e.banNet(p, ttl, now)
 	if err != nil {
 		return false, err
 	}
-	e.mu.Lock()
-	e.bannedNet[p] = now.Add(ttl)
-	e.mu.Unlock()
 	if note == "" {
 		note = "вручную"
 	}
@@ -881,6 +918,8 @@ func (e *Engine) ManualBanNet(p netip.Prefix, ttl time.Duration, note string) (b
 // Lift снимает бан адреса или подсети по записи из списка банов.
 func (e *Engine) Lift(target string) error {
 	if p, err := netip.ParsePrefix(target); err == nil {
+		e.fwMu.Lock()
+		defer e.fwMu.Unlock()
 		e.mu.Lock()
 		delete(e.bannedNet, p)
 		e.mu.Unlock()
@@ -899,6 +938,8 @@ func (e *Engine) Lift(target string) error {
 // Unban снимает бан и сбрасывает счёт.
 func (e *Engine) Unban(ip netip.Addr) error {
 	now := e.Now()
+	e.fwMu.Lock()
+	defer e.fwMu.Unlock()
 	e.mu.Lock()
 	delete(e.banned, ip)
 	e.Scorer.Reset(ip)

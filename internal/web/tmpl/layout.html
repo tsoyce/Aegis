@@ -16,7 +16,7 @@
   <a class="brand" href="/" aria-label="Aegis, обзор"><img src="/static/mark.svg" alt=""><span><b>Aegis</b><small>страж серверов</small></span></a>
   <a href="/" {{if eq $sec "summary"}}aria-current="page"{{end}}>{{template "i" "grid"}}<span>Обзор</span></a>
   <a href="/incidents" {{if eq $sec "events"}}aria-current="page"{{end}}>{{template "i" "pulse"}}<span>События</span></a>
-  <a href="/mode" {{if eq $sec "protect"}}aria-current="page"{{end}}>{{template "i" "shield"}}<span>Защита</span>{{if or .Observe .Paused}}<span class="badge" title="Защита отключена">!</span>{{end}}</a>
+  <a href="/mode" {{if eq $sec "protect"}}aria-current="page"{{end}}>{{template "i" "shield"}}<span>Защита</span>{{if or .Observe .Paused .Fault}}<span class="badge" title="Защита не работает">!</span>{{end}}</a>
   <a href="/servers" {{if eq $sec "servers"}}aria-current="page"{{end}}>{{template "i" "server"}}<span>Серверы</span></a>
   <a href="/access" {{if eq $sec "panel"}}aria-current="page"{{end}}>{{template "i" "key"}}<span>Панель</span></a>
   <div class="side-foot">
@@ -35,12 +35,13 @@
     <kbd>Ctrl K</kbd>
   </form>
   <span class="sp"></span>
-  <a href="/mode" class="pill {{if .Paused}}bad{{else if .Observe}}warn{{else}}ok{{end}}">{{template "i" "shield"}}{{if .Paused}}Пауза{{else if .Observe}}Защита отключена{{else}}Защита включена{{end}}</a>
+  <a href="/mode" class="pill {{if or .Paused .Fault}}bad{{else if .Observe}}warn{{else}}ok{{end}}">{{template "i" "shield"}}{{if .Paused}}Пауза{{else if .Fault}}Защита не работает{{else if .Observe}}Защита отключена{{else}}Защита включена{{end}}</a>
   <a href="/access" class="pill {{if not .OpenUntil.IsZero}}bad{{end}}">{{template "i" "lock"}}{{if .OpenUntil.IsZero}}Вход закрыт{{else}}Вход открыт до {{hm .OpenUntil}}{{end}}</a>
   <a href="/health" class="ver" title="Версия Aegis на этом сервере">v{{.Version}}</a>
 </div>
 {{with .Tabs}}<nav class="tabs" aria-label="Вкладки раздела">{{range .}}<a href="{{.Href}}"{{if .On}} aria-current="page"{{end}}>{{.Text}}</a>{{end}}</nav>{{end}}
 {{if .Paused}}<p class="banner bad">{{template "i" "alert"}}<span>Аварийная пауза (<code>aegis panic</code>): правила сняты, баны только записываются. Вернуть защиту: <code>aegis resume</code> или кнопка «Снять паузу» на экране <a href="/mode">«Режим»</a>.</span></p>{{end}}
+{{with .Fault}}<p class="banner bad">{{template "i" "alert"}}<span>Защита включена, но баны сейчас не действуют: {{.}}. Aegis пробует восстановить их раз в минуту; подробности на экране <a href="/health">«Здоровье»</a>.</span></p>{{end}}
 {{end}}
 {{template "content" .}}
 </main>

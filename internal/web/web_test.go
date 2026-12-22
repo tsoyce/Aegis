@@ -1,6 +1,7 @@
 package web
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tsoyce/aegis/internal/ban"
 	"github.com/tsoyce/aegis/internal/config"
 	"github.com/tsoyce/aegis/internal/engine"
 	"github.com/tsoyce/aegis/internal/event"
@@ -185,9 +187,49 @@ func TestModeSwitchNeedsOwnAddress(t *testing.T) {
 	}
 }
 
+// v0.8.3: защита включена, но nft не работает — панель не говорит «включена».
+func TestBrokenFirewallShown(t *testing.T) {
+	s, e := setup(t)
+	e.Banner.FW = brokenFW{}
+	if err := e.SetMode("enforce"); err == nil {
+		t.Fatal("сломанный nft не дал ошибки")
+	}
+	for i := 0; i < 30; i++ {
+		e.BadLine("example.com", "<script>x")
+	}
+	h := s.Panel()
+	r := httptest.NewRequest("POST", "/login", strings.NewReader("password=secret"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	c := w.Result().Cookies()[0]
+	for p, want := range map[string]string{"/": "Защита не работает", "/mode": "Защита не работает", "/health": "баны не действуют: nft сломан"} {
+		r := httptest.NewRequest("GET", p, nil)
+		r.AddCookie(c)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		b := w.Body.String()
+		if !strings.Contains(b, want) || strings.Contains(b, ">Защита включена<") || strings.Contains(b, "<script>x") {
+			t.Errorf("%s: нет «%s» или осталось «Защита включена»", p, want)
+		}
+		if p == "/health" && !strings.Contains(b, "30 из 30") {
+			t.Error("непонятых строк не видно")
+		}
+	}
+	sn := s.Snapshot()
+	if x := sn.Sensors[len(sn.Sensors)-1]; !x.Bad || x.Err == "" {
+		t.Errorf("второй сервер не сообщает о сломанном фаерволе: %+v", x)
+	}
+}
+
+type brokenFW struct{ nopFW }
+
+func (brokenFW) Setup([]netip.Prefix, ban.Bans) error { return errors.New("nft сломан") }
+
 type nopFW struct{}
 
-func (nopFW) Setup([]netip.Prefix) error               { return nil }
+func (nopFW) Setup([]netip.Prefix, ban.Bans) error     { return nil }
+func (nopFW) Missing(ban.Bans) (string, error)         { return "", nil }
 func (nopFW) Ban(netip.Addr, time.Duration) error      { return nil }
 func (nopFW) Unban(netip.Addr) error                   { return nil }
 func (nopFW) BanNet(netip.Prefix, time.Duration) error { return nil }
