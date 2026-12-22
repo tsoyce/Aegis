@@ -80,6 +80,9 @@ func (e *Engine) pulseBack(was pulse) {
 	e.Notify.Now(fmt.Sprintf("Aegis снова работает. До этого он остановился не по команде: последний признак жизни %s, запущен %s. "+
 		"Баны на это время оставались в силе, если сервер не перезагружался. Причина: journalctl -u aegis.",
 		was.Alive.Local().Format("02.01 15:04"), e.Started.Local().Format("02.01 15:04")))
+	if !e.Notify.Enabled() {
+		return // сказано только в журнал: не глушить сообщение, когда Telegram настроят
+	}
 	if p, ok := readPulse(e.Cfg.DataDir); ok {
 		p.Back = e.Now()
 		writePulse(e.Cfg.DataDir, p)
