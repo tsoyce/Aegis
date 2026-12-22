@@ -84,6 +84,10 @@ func (t *Telegram) Run(ctx context.Context) {
 	}
 }
 
+// Send — отправить и дождаться ответа (для `aegis alert`: процесс живёт
+// ровно одно сообщение).
+func (t *Telegram) Send(ctx context.Context, text string) error { return t.send(ctx, text) }
+
 func (t *Telegram) send(ctx context.Context, text string) error {
 	api := t.API
 	if api == "" {

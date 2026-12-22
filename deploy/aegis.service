@@ -9,6 +9,12 @@ Type=simple
 ExecStart=/usr/local/bin/aegis run -c /etc/aegis/aegis.toml
 Restart=on-failure
 RestartSec=5
+# Падает по кругу — всё равно поднимать: без стража сервер открыт.
+# Зависший агент (главный цикл молчит 3 минуты) перезапускается.
+WatchdogSec=180
+NotifyAccess=main
+# Агент упал — сообщить в Telegram (при штатной остановке молчит).
+ExecStopPost=-/usr/local/bin/aegis alert -c /etc/aegis/aegis.toml
 RuntimeDirectory=aegis
 RuntimeDirectoryMode=0700
 StateDirectory=aegis

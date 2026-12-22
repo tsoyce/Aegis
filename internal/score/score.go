@@ -100,8 +100,8 @@ type State struct {
 	win404  time.Time
 	n404    int
 	geoDone bool
-	pastOK  bool         // прошлое адреса уже учтено (до следующего бана)
-	tries   [24]slowHour // v0.8.4: неудачные входы по SSH по часам суток
+	pastOK  bool          // прошлое адреса уже учтено (до следующего бана)
+	tries   *[24]slowHour // v0.8.4: неудачные входы по SSH по часам суток
 	// Asked — когда впервые спросили DNS об этом «поисковике» (v0.8.3).
 	Asked time.Time
 }
@@ -138,7 +138,7 @@ type slowHour struct {
 
 func New() *Scorer {
 	return &Scorer{W: DefaultWeights(), T: DefaultThresholds(), HalfLife: time.Hour,
-		Scanner: DefaultScanner, RateMin: 240, Max404: 40, MaxIPs: 200_000,
+		Scanner: DefaultScanner, RateMin: 240, Max404: 40, MaxIPs: 60_000,
 		ips: map[netip.Addr]*State{}}
 }
 
@@ -204,7 +204,7 @@ func (s *Scorer) Observe(ev event.Event) *State {
 			for _, k := range []string{"ssh_root", "ssh_invalid", "ssh_fail", "ssh_preauth", "ssh_slow"} {
 				delete(st.reasons, k)
 			}
-			st.tries = [24]slowHour{}
+			st.tries = nil
 		}
 	case event.WebHit:
 		s.web(st, ev)
@@ -226,6 +226,9 @@ func (s *Scorer) slow(st *State, t time.Time) {
 		return
 	}
 	h := t.Unix() / 3600
+	if st.tries == nil { // у большинства адресов SSH нет вовсе: не держать массив зря
+		st.tries = new([24]slowHour)
+	}
 	x := &st.tries[h%24]
 	if x.hour != h {
 		*x = slowHour{hour: h}
@@ -461,12 +464,13 @@ func (s *Scorer) Reset(ip netip.Addr) {
 	if st := s.ips[ip]; st != nil {
 		st.reasons = map[string]*acc{}
 		// v0.8.4: вернулся после бана — прошлое и сеть хостинга в счёт заново.
-		st.geoDone, st.pastOK, st.tries = false, false, [24]slowHour{}
+		st.geoDone, st.pastOK, st.tries = false, false, nil
 	}
 }
 
-// Prune выбрасывает остывшие адреса. hard — ещё и половину самых старых,
-// когда упёрлись в MaxIPs (держим память в бюджете).
+// Prune выбрасывает остывшие адреса. hard — ещё и половину, когда упёрлись в
+// MaxIPs (держим память в бюджете). v0.9: сначала самые спокойные, а среди
+// равных — самые старые: поток одноразовых адресов не вытесняет нарушителя.
 func (s *Scorer) Prune(now time.Time, hard bool) {
 	for ip, st := range s.ips {
 		if now.Sub(st.LastSeen) > 24*time.Hour && s.Score(st, now) < 1 {
@@ -478,7 +482,16 @@ func (s *Scorer) Prune(now time.Time, hard bool) {
 		for _, st := range s.ips {
 			all = append(all, st)
 		}
-		sort.Slice(all, func(i, j int) bool { return all[i].LastSeen.Before(all[j].LastSeen) })
+		sc := make(map[*State]int, len(all))
+		for _, st := range all {
+			sc[st] = int(s.Score(st, now) + 0.5)
+		}
+		sort.Slice(all, func(i, j int) bool {
+			if a, b := sc[all[i]], sc[all[j]]; a != b {
+				return a < b
+			}
+			return all[i].LastSeen.Before(all[j].LastSeen)
+		})
 		for _, st := range all[:len(all)/2] {
 			delete(s.ips, st.IP)
 		}

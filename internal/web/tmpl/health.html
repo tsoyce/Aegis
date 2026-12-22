@@ -1,5 +1,5 @@
 {{define "content"}}
-<header class="ph"><div><h1>Здоровье</h1><p class="sub">Работает ли сам Aegis на этом сервере: датчики, очередь, база, фаервол.</p></div></header>
+<header class="ph"><div><h1>Здоровье</h1><p class="sub">Работает ли сам Aegis на этом сервере: датчики, очередь, база, фаервол.</p></div>{{if .Enforcing}}<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn">Проверить фаервол</button></form>{{end}}</header>{{with .Msg}}<p class="banner ok">{{template "i" "check"}}<span>{{.}}</span></p>{{end}}{{with .Err}}<p class="banner">{{template "i" "alert"}}<span>{{.}}</span></p>{{end}}
 <p class="banner {{if .Bad}}{{else}}ok{{end}}">{{template "i" (or (and .Bad "alert") "check")}}<span>{{if .Bad}}Требует внимания: {{.Bad}}{{else}}Всё в порядке{{end}}</span></p>
 <div class="card list">
 {{range .Rows}}<div class="li">
