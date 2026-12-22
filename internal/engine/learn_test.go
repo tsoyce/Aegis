@@ -60,6 +60,15 @@ func TestReplay(t *testing.T) {
 	var b strings.Builder
 	r.Print(&b)
 	t.Log("\n" + b.String())
+	// v0.9.1: советы по весам и замер последовательностей в отчёте повтора.
+	for _, want := range []string{"Советы по весам правил", "Последовательности путей", "вывод:"} {
+		if !strings.Contains(b.String(), want) {
+			t.Fatalf("в отчёте нет %q", want)
+		}
+	}
+	if r.Weights.Bad == 0 {
+		t.Fatalf("советы без исходов: %+v", r.Weights)
+	}
 	m := r.Metrics
 	if r.Nights < 2 || m.Raised == 0 || m.Early == 0 || m.FalseSafe != 0 || m.Covered == 0 {
 		t.Fatalf("повтор: ночей %d, %+v", r.Nights, m)

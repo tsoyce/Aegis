@@ -55,6 +55,7 @@ type Engine struct {
 
 	mu        sync.Mutex // Scorer, banned, bannedNet, crowd, netSkip, spared
 	banned    map[netip.Addr]time.Time
+	onScore   func(st *score.State, sc float64, now time.Time) // v0.9.1: только повтор
 	bannedNet map[netip.Prefix]time.Time
 	crowd     map[netip.Prefix]map[netip.Addr]time.Time
 	netSkip   map[netip.Prefix]time.Time // подсеть банить нельзя — не пробовать до
@@ -434,6 +435,9 @@ func (e *Engine) Handle(ev event.Event) {
 		}
 	}
 
+	if e.onScore != nil && st != nil && sc > 0 {
+		e.onScore(st, sc, now) // v0.9.1: повтор собирает снимки счёта для советов по весам
+	}
 	total := sc
 	if live > 0 {
 		total = min(100, sc+live)
