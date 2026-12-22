@@ -45,7 +45,7 @@ func TestIncidents(t *testing.T) {
 	if inc[2].Key != "crowd" || inc[2].OutText() != "бан сети" || strings.Contains(inc[2].Summary(), ": 1, 2") {
 		t.Errorf("толпа: %+v %q", inc[2], inc[2].Summary())
 	}
-	if inc[0].Href() != "/ip/192.0.2.9" || root.Href() != "/bans" {
+	if inc[0].Href() != "/ip/192.0.2.9" || root.Href() != "/bans?kind=ssh_root&view=past" {
 		t.Errorf("ссылки: %s %s", inc[0].Href(), root.Href())
 	}
 }

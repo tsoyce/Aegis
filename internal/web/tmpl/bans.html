@@ -1,22 +1,31 @@
 {{define "content"}}
-<header class="ph"><div><h1>Баны</h1><p class="sub">Кто сейчас в фаерволе этого сервера и кого банили недавно. Все баны истекают сами.</p></div></header>
+<header class="ph"><div><h1>Баны</h1><p class="sub">Кто сейчас в фаерволе этого сервера и кого банили раньше. Все баны истекают сами.</p></div></header>
 {{with .Msg}}<p class="banner ok">{{template "i" "check"}}<span>{{.}}</span></p>{{end}}
+{{$q := .BQ}}{{$csrf := .CSRF}}{{$now := .Now}}
+<nav class="seg" aria-label="Какие баны">
+  <a href="{{if $q.Q}}/bans?q={{$q.Q}}{{else}}/bans{{end}}"{{if ne $q.View "past"}} aria-current="page"{{end}}>Действуют <b>{{.NActive}}</b></a>
+  <a href="/bans?view=past{{if $q.Q}}&amp;q={{$q.Q}}{{end}}"{{if eq $q.View "past"}} aria-current="page"{{end}}>История</a>
+</nav>
+<form class="filter" method="get" action="/bans" role="search">
+  {{if $q.View}}<input type="hidden" name="view" value="{{$q.View}}">{{end}}
+  {{if $q.Kind}}<input type="hidden" name="kind" value="{{$q.Kind}}">{{end}}
+  <label class="find">{{template "i" "search"}}<input name="q" value="{{$q.Q}}" placeholder="Адрес, сеть или причина" aria-label="Поиск по банам" autocomplete="off"></label>
+  <button class="btn">Найти</button>
+  {{if $q.Q}}<a class="btn" href="{{$q.Href "q" ""}}">Сбросить</a>{{end}}
+</form>
+{{if gt (len .Kinds) 2}}<nav class="kinds" aria-label="Вид бана">{{range .Kinds}}<a href="{{.Href}}"{{if .On}} aria-current="page"{{end}}>{{.Title}} <b>{{.N}}</b></a>{{end}}</nav>{{end}}
 <div class="card">
-<div class="ch"><h2>Действуют</h2><span class="chip c-ban">{{len .Active}}</span></div>
+<div class="ch"><h2>{{if eq $q.View "past"}}История банов{{else}}Действуют{{end}}</h2>{{if .N}}<span class="mute small">{{if gt .N (len .Rows)}}{{.From}}–{{.To}} из {{.N}}{{else}}{{.N}}{{end}}</span>{{end}}</div>
 <div class="list">
-{{$csrf := .CSRF}}
-{{range .Active}}<div class="li">
+{{range .Rows}}<div class="ban">
   {{if isnet .IP}}<span class="ip">{{.IP}}</span>{{else}}<a class="ip" href="/ip/{{.IP}}">{{.IP}}</a>{{end}}
-  <span class="chip {{if .Applied}}c-ban{{else}}c-w{{end}}">{{if .Applied}}бан{{else}}был бы{{end}}{{if isnet .IP}} · подсеть{{else}} · {{.Score}}{{end}}</span>
-  <span class="mute small">ещё {{left .Until}}</span>
-  <span class="mute small grow">{{.Reason}}</span>
-  <form method="post" action="/bans/lift"><input type="hidden" name="csrf" value="{{$csrf}}"><input type="hidden" name="target" value="{{.IP}}"><button class="btn sm">Снять</button></form>
+  <span class="chip {{if not .Lifted.IsZero}}c-h{{else if .Applied}}c-ban{{else}}c-w{{end}}">{{if not .Lifted.IsZero}}снят{{else if .Applied}}бан{{else}}был бы{{end}}{{if isnet .IP}} · подсеть{{else if .Score}} · {{.Score}}{{end}}</span>
+  <span class="when mute small">{{if eq $q.View "past"}}{{date .At}}{{else}}{{left .Until}}{{end}}</span>
+  <span class="rsn mute small">{{.Reason}}{{if ne .By "auto"}} · {{.By}}{{end}}</span>
+  {{if and (ne $q.View "past") .Lifted.IsZero}}<form class="acts" method="post" action="/bans/lift"><input type="hidden" name="csrf" value="{{$csrf}}"><input type="hidden" name="target" value="{{.IP}}">{{with $q.Q}}<input type="hidden" name="q" value="{{.}}">{{end}}{{with $q.Kind}}<input type="hidden" name="kind" value="{{.}}">{{end}}{{if gt $q.Page 1}}<input type="hidden" name="p" value="{{$q.Page}}">{{end}}<button class="btn sm" formaction="/bans/extend" name="add" value="7d" title="Добавить неделю к оставшемуся сроку">+7 дней</button><button class="btn sm">Снять</button></form>{{end}}
 </div>
-{{else}}<p class="empty">Никого.</p>{{end}}
-</div></div>
-<div class="card"><h2>Последние</h2>
-<div class="list">
-{{range .Recent}}<div class="li"><span class="t">{{date .At}}</span>{{if isnet .IP}}<span class="ip">{{.IP}}</span>{{else}}<a class="ip" href="/ip/{{.IP}}">{{.IP}}</a>{{end}}<span class="mute small">{{.By}}{{if not .Lifted.IsZero}} · снят{{end}}</span><span class="mute small grow">{{.Reason}}</span></div>
-{{else}}<p class="empty">Банов ещё не было.</p>{{end}}
-</div></div>
+{{else}}<p class="empty">{{if or $q.Q $q.Kind}}По этому отбору ничего нет.{{else if eq $q.View "past"}}Банов ещё не было.{{else}}Сейчас никто не забанен.{{end}}</p>{{end}}
+</div>
+{{with .Pages}}<nav class="pages" aria-label="Страницы">{{range .}}{{if .N}}<a href="{{.Href}}"{{if .On}} aria-current="page"{{end}}>{{.N}}</a>{{else}}<span>…</span>{{end}}{{end}}</nav>{{end}}
+</div>
 {{end}}
