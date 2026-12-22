@@ -72,6 +72,11 @@ func TestPulse(t *testing.T) {
 		t.Fatal("штатная остановка не отмечена")
 	}
 	e.pulseBack(p)
+	if p, _ := readPulse(dir); !p.Back.IsZero() {
+		t.Fatal("Telegram не настроен, а сообщение отмечено отправленным")
+	}
+	e.Notify.Token, e.Notify.ChatID, e.Notify.API = "1:x", "2", "http://127.0.0.1:1"
+	e.pulseBack(p)
 	if p, _ := readPulse(dir); p.Back.IsZero() {
 		t.Fatal("сообщение о возвращении не отмечено: повторится при каждом сбое")
 	}
