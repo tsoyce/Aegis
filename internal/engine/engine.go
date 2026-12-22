@@ -95,18 +95,19 @@ func New(cfg config.Config, st *store.Store, fw ban.Firewall) (*Engine, error) {
 	// v0.6.1: кому верит fail2ban (ignoreip), того не банит и Aegis.
 	if cfg.Fail2ban.TrustIgnoreIP {
 		for _, a := range fail2ban.IgnoreIPs() {
-			al.Add(a, "ignoreip fail2ban")
+			al.Add(a, "ignoreip fail2ban", allow.Fail2ban)
 		}
 	}
 	if st != nil {
 		extra, _ := st.Allows()
 		for _, a := range extra {
-			al.Add(a[0], a[1])
+			al.Add(a[0], a[1], allow.Panel)
 		}
 	}
 	sc := score.New()
 	sc.W, sc.T, sc.HalfLife = cfg.Score.Weights, cfg.Score.Thresholds, cfg.Score.HalfLife.Duration
 	sc.Scanner, sc.RateMin, sc.Max404 = cfg.Web.Scanner, cfg.Web.RateMin, cfg.Web.Max404
+	sc.SlowSSH = cfg.Ban.SlowSSH
 	pol := ban.Policy{Memory: cfg.Ban.Memory.Duration}
 	for _, d := range cfg.Ban.Steps {
 		pol.Steps = append(pol.Steps, d.Duration)
@@ -132,6 +133,10 @@ func New(cfg config.Config, st *store.Store, fw ban.Firewall) (*Engine, error) {
 		}
 	}
 	e.Learn = learn.New(cfg.Learn)
+	e.Scorer.Past = e.past
+	if n, ok := fw.(*ban.NFT); ok {
+		n.Forward = cfg.Ban.Forward
+	}
 	e.Learn.Store = st
 	e.Learn.Safe = al.Allowed
 	if e.Geo != nil {
@@ -954,7 +959,7 @@ func (e *Engine) Unban(ip netip.Addr) error {
 
 // AddAllow — в белый список навсегда: снимает бан и обновляет nft.
 func (e *Engine) AddAllow(cidr, note string) error {
-	p, err := allow.ParsePrefix(cidr)
+	p, err := allow.ParseNarrow(cidr)
 	if err != nil {
 		return err
 	}
@@ -964,10 +969,57 @@ func (e *Engine) AddAllow(cidr, note string) error {
 	if err := e.Store.AddAllow(p.String(), note, e.Now()); err != nil {
 		return err
 	}
-	e.Allow.Add(p.String(), note)
+	e.Allow.Add(p.String(), note, allow.Panel)
 	if p.IsSingleIP() {
 		e.Learn.Label(p.Addr(), false, 1, "allow", e.Now())
 		e.Unban(p.Addr())
+	}
+	if e.Enforcing() {
+		return e.Setup()
+	}
+	return nil
+}
+
+// RemoveAllow убирает из белого списка запись, сделанную в панели или
+// командой (v0.8.4). Встроенные, конфиг и общий список отсюда не правятся.
+func (e *Engine) RemoveAllow(cidr string) error {
+	p, err := allow.ParsePrefix(cidr)
+	if err != nil {
+		return err
+	}
+	mine := false
+	where := ""
+	for _, x := range e.Allow.Entries() {
+		if x.Prefix != p {
+			continue
+		}
+		switch x.Source {
+		case allow.Panel:
+			mine = true
+		case allow.Config:
+			where = "она в /etc/aegis/aegis.toml"
+		case allow.Main:
+			where = "она из общего списка, уберите её на основном сервере"
+		case allow.Fail2ban:
+			where = "она из ignoreip fail2ban"
+		default:
+			where = "она встроенная"
+		}
+	}
+	if !mine {
+		if where == "" {
+			where = "такой записи нет"
+		}
+		return fmt.Errorf("%s не убрать отсюда: %s", p, where)
+	}
+	if err := e.Store.DelAllow(p.String()); err != nil {
+		return err
+	}
+	e.Allow.Remove(p, allow.Panel)
+	if own, _ := e.Allow.Allowed(p.Addr()); p.IsSingleIP() && !own {
+		if err := e.Learn.Unallow(p.Addr()); err != nil {
+			log.Printf("опыт: %v", err)
+		}
 	}
 	if e.Enforcing() {
 		return e.Setup()

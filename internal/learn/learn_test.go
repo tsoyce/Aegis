@@ -404,3 +404,18 @@ func TestMaxStepDown(t *testing.T) {
 		t.Fatalf("упал за ночь %.1f → %.1f", was, p)
 	}
 }
+
+// v0.8.4: убрали из белого списка — метка «свой» уходит вместе с записью.
+func TestUnallow(t *testing.T) {
+	c := DefaultConfig()
+	c.Enabled = true
+	l := New(c)
+	ip, now := netip.MustParseAddr("203.0.113.1"), time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	l.Label(ip, false, 1, "allow", now)
+	if l.isSafe(ip) == "" {
+		t.Fatal("метка не поставлена")
+	}
+	if err := l.Unallow(ip); err != nil || l.isSafe(ip) != "" || len(l.pend) != 0 {
+		t.Fatalf("%v %q %v", err, l.isSafe(ip), l.pend)
+	}
+}

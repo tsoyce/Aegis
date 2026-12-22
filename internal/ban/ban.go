@@ -149,11 +149,15 @@ type Runner func(script string) error
 // NFT — палач на nftables: своя таблица inet aegis, ничего чужого не трогает.
 type NFT struct {
 	Table string
-	Run   Runner
-	List  func(table string) (string, error) // текст `nft list table`
+	// Forward — v0.8.4: отбрасывать забаненных и на пути к контейнерам.
+	// Порты Docker идут мимо input: бан адреса их не закрывал.
+	Forward bool
+	fwdErr  string // эту цепочку ядро не приняло; остальная таблица стоит
+	Run     Runner
+	List    func(table string) (string, error) // текст `nft list table`
 }
 
-func NewNFT() *NFT { return &NFT{Table: "aegis", Run: runNFT, List: listNFT} }
+func NewNFT() *NFT { return &NFT{Table: "aegis", Forward: true, Run: runNFT, List: listNFT} }
 
 // nftTimeout — зависший nft не должен остановить стража.
 const nftTimeout = 10 * time.Second
@@ -194,6 +198,29 @@ func runNFT(script string) error {
 // при этом правила только отбрасывают (drop) или пропускают дальше
 // (return): чужие разрешения и запреты не трогаем.
 func (n *NFT) Setup(allowed []netip.Prefix, bans Bans) error {
+	if n.Forward {
+		err := n.setup(allowed, bans, true)
+		if err == nil {
+			n.fwdErr = ""
+			return nil
+		}
+		// Без conntrack правило не поставить. Защита самого сервера важнее:
+		// таблица — без этой цепочки, а причина — в панели.
+		if err2 := n.setup(allowed, bans, false); err2 != nil {
+			return err2
+		}
+		n.fwdErr = err.Error()
+		return nil
+	}
+	n.fwdErr = ""
+	return n.setup(allowed, bans, false)
+}
+
+// ForwardErr — почему баны не действуют на контейнеры ("" — действуют или
+// выключены в конфиге). Как и Setup, под замком зовущего.
+func (n *NFT) ForwardErr() string { return n.fwdErr }
+
+func (n *NFT) setup(allowed []netip.Prefix, bans Bans, forward bool) error {
 	var a4, a6 []string
 	for _, p := range Merge(allowed) {
 		if p.Addr().Is4() {
@@ -214,7 +241,19 @@ func (n *NFT) Setup(allowed []netip.Prefix, bans Bans) error {
 	b.WriteString("\tchain input {\n\t\ttype filter hook input priority -5; policy accept;\n")
 	b.WriteString("\t\tip saddr @allow4 return\n\t\tip6 saddr @allow6 return\n")
 	b.WriteString("\t\tip saddr @ban4 counter drop\n\t\tip6 saddr @ban6 counter drop\n")
-	b.WriteString("\t\tip saddr @net4 counter drop\n\t\tip6 saddr @net6 counter drop\n\t}\n}\n")
+	b.WriteString("\t\tip saddr @net4 counter drop\n\t\tip6 saddr @net6 counter drop\n\t}\n")
+	if forward {
+		// Только соединения, начатые снаружи: ответы на запросы самих
+		// контейнеров и клиентов VPN к такому адресу не теряются — ровно
+		// то, что обещает бан: «не пускать к нам».
+		b.WriteString("\tchain forward {\n\t\ttype filter hook forward priority -5; policy accept;\n")
+		b.WriteString("\t\tip saddr @allow4 return\n\t\tip6 saddr @allow6 return\n")
+		for _, x := range []string{"ip saddr @ban4", "ip6 saddr @ban6", "ip saddr @net4", "ip6 saddr @net6"} {
+			b.WriteString("\t\tct direction original " + x + " counter drop\n")
+		}
+		b.WriteString("\t}\n")
+	}
+	b.WriteString("}\n")
 	var i4, i6 []string
 	for ip, ttl := range bans.IPs {
 		el := fmt.Sprintf("%s timeout %ds", ip, seconds(ttl))
@@ -265,17 +304,27 @@ func (n *NFT) Missing(bans Bans) (string, error) {
 	if strings.Contains(out, "flags dormant") {
 		return "таблица выключена (dormant)", nil
 	}
-	if !strings.Contains(out, "hook input") {
-		return "нет цепочки input", nil
+	chains := []string{"input"}
+	if n.Forward && n.fwdErr == "" {
+		chains = append(chains, "forward")
 	}
+	for _, c := range chains {
+		if !strings.Contains(out, "hook "+c) {
+			return "нет цепочки " + c, nil
+		}
+	}
+	chain := ""
 	have := map[string]bool{}
 	rules := map[string]bool{}
 	for _, l := range strings.Split(out, "\n") {
 		l = strings.TrimSpace(l)
-		if strings.Contains(l, "saddr @") {
-			f := strings.Fields(l)
-			if f[len(f)-1] == "drop" {
-				rules[strings.TrimPrefix(f[2], "@")] = true
+		if f := strings.Fields(l); len(f) > 1 && f[0] == "chain" {
+			chain = f[1]
+			continue
+		}
+		if _, set, ok := strings.Cut(l, "saddr @"); ok {
+			if strings.HasSuffix(l, " drop") {
+				rules[chain+" "+strings.Fields(set)[0]] = true
 			}
 			continue
 		}
@@ -285,9 +334,11 @@ func (n *NFT) Missing(bans Bans) (string, error) {
 			}
 		}
 	}
-	for _, s := range []string{"ban4", "ban6", "net4", "net6"} {
-		if !rules[s] {
-			return "нет правила для набора " + s, nil
+	for _, c := range chains {
+		for _, s := range []string{"ban4", "ban6", "net4", "net6"} {
+			if !rules[c+" "+s] {
+				return "в цепочке " + c + " нет правила для набора " + s, nil
+			}
 		}
 	}
 	lost := 0

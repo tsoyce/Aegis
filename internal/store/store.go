@@ -270,11 +270,45 @@ func (s *Store) AddBan(b Ban) (int64, error) {
 	return r.LastInsertId()
 }
 
-// BanCount — сколько раз адрес банили (или «банили бы») с since.
+// BanCount — сколько раз адрес банили (или «банили бы») с since. v0.8.4:
+// снятый руками бан — ошибка, следующий срок он не удлиняет.
 func (s *Store) BanCount(ip string, since time.Time) int {
 	var n int
-	s.DB.QueryRow(`SELECT count(*) FROM bans WHERE ip=? AND at>=? AND by='auto'`, ip, ms(since)).Scan(&n)
+	s.DB.QueryRow(`SELECT count(*) FROM bans WHERE ip=? AND at>=? AND by='auto' AND lifted IS NULL`, ip, ms(since)).Scan(&n)
 	return n
+}
+
+// Offender — адрес или подсеть, которых банили не раз (v0.8.4).
+type Offender struct {
+	IP          string
+	Bans        int
+	First, Last time.Time // начало первого и последнего бана
+	Until       time.Time
+	Reason      string // за что последний
+}
+
+// Offenders — банили сами правила, не меньше двух раз с since; снятые руками
+// баны не в счёт.
+func (s *Store) Offenders(since time.Time, limit int) ([]Offender, error) {
+	rows, err := s.DB.Query(`SELECT g.ip, g.n, g.a, b.at, b.until, b.reason FROM
+		(SELECT ip, count(*) AS n, min(at) AS a, max(id) AS last FROM bans
+			WHERE at>=? AND by='auto' AND lifted IS NULL GROUP BY ip HAVING count(*)>1) g
+		JOIN bans b ON b.id=g.last ORDER BY g.n DESC, b.at DESC LIMIT ?`, ms(since), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Offender
+	for rows.Next() {
+		var o Offender
+		var a, at, until int64
+		if err := rows.Scan(&o.IP, &o.Bans, &a, &at, &until, &o.Reason); err != nil {
+			return nil, err
+		}
+		o.First, o.Last, o.Until = fromMS(a), fromMS(at), fromMS(until)
+		out = append(out, o)
+	}
+	return out, rows.Err()
 }
 
 // LiftBan снимает действующие баны адреса.
@@ -505,6 +539,11 @@ func (s *Store) KnownUser(user string) bool {
 // Allow — добавленное из панели или CLI в белый список.
 func (s *Store) AddAllow(cidr, note string, at time.Time) error {
 	_, err := s.DB.Exec(`INSERT INTO allow(cidr,note,at) VALUES(?,?,?) ON CONFLICT(cidr) DO UPDATE SET note=excluded.note`, cidr, note, ms(at))
+	return err
+}
+
+func (s *Store) DelAllow(cidr string) error {
+	_, err := s.DB.Exec(`DELETE FROM allow WHERE cidr=?`, cidr)
 	return err
 }
 

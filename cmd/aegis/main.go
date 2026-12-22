@@ -47,7 +47,9 @@ const usage = `aegis — страж сервера
   aegis report [-since 24h] отчёт по логам без агента: кто ломится, кого забанил бы
   aegis ban IP [-for 1h]    забанить вручную
   aegis unban IP            снять бан
-  aegis allow IP|СЕТЬ       в белый список навсегда
+  aegis allow IP|СЕТЬ       в белый список навсегда (не шире /16)
+  aegis disallow IP|СЕТЬ    убрать из белого списка
+  aegis offenders           кого банили не раз за последний месяц
   aegis panic               снять ВСЕ правила Aegis за секунду и поставить паузу
   aegis resume              снять паузу
   aegis mode observe|enforce переключить режим (запоминается)
@@ -126,6 +128,10 @@ func main() {
 		call("POST", "/api/unban", map[string]string{"ip": arg()})
 	case "allow":
 		call("POST", "/api/allow", map[string]string{"ip": arg(), "note": *note})
+	case "disallow":
+		call("POST", "/api/allow/remove", map[string]string{"ip": arg()})
+	case "offenders":
+		call("GET", "/api/offenders", nil)
 	case "panic":
 		c := load()
 		start := time.Now()

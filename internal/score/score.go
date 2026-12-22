@@ -100,6 +100,8 @@ type State struct {
 	win404  time.Time
 	n404    int
 	geoDone bool
+	pastOK  bool         // прошлое адреса уже учтено (до следующего бана)
+	tries   [24]slowHour // v0.8.4: неудачные входы по SSH по часам суток
 	// Asked — когда впервые спросили DNS об этом «поисковике» (v0.8.3).
 	Asked time.Time
 }
@@ -119,7 +121,19 @@ type Scorer struct {
 	// (2 во время осады в бою, иначе 1). nil — 1.
 	DCBoost func(time.Time) float64
 
+	// Past — v0.8.4: добавка за прошлое адреса (прошлые баны, атаки на
+	// других серверах) к первой плохой причине. nil — без неё.
+	Past func(ip netip.Addr, t time.Time) (pts float64, text string)
+	// SlowSSH — v0.8.4: неудачных входов по SSH за сутки, после которых бан,
+	// даже если баллы между ними успевают остыть. 0 — выключено.
+	SlowSSH int
+
 	ips map[netip.Addr]*State
+}
+
+type slowHour struct {
+	hour int64
+	n    int
 }
 
 func New() *Scorer {
@@ -168,6 +182,9 @@ func (s *Scorer) Observe(ev event.Event) *State {
 	t := ev.Time
 	switch ev.Kind {
 	case event.SSHFail:
+		if !strings.HasPrefix(ev.User, "?") { // их считает SSHInvalidUser
+			s.slow(st, t)
+		}
 		switch {
 		case ev.User == "root":
 			s.add(st, t, "ssh_root", "неверный пароль root по SSH", s.W.SSHFailRoot)
@@ -177,15 +194,17 @@ func (s *Scorer) Observe(ev event.Event) *State {
 			s.add(st, t, "ssh_fail", "неверный пароль по SSH", s.W.SSHFail)
 		}
 	case event.SSHInvalidUser:
+		s.slow(st, t)
 		s.add(st, t, "ssh_invalid", "SSH: перебор несуществующих имён", s.W.SSHInvalidUser)
 	case event.SSHPreauth:
 		s.add(st, t, "ssh_preauth", "SSH: обрыв до входа", s.W.SSHPreauth)
 	case event.SSHAccepted:
 		// Удачный вход по ключу снимает SSH-подозрения: это свой.
 		if ev.Method == "publickey" {
-			for _, k := range []string{"ssh_root", "ssh_invalid", "ssh_fail", "ssh_preauth"} {
+			for _, k := range []string{"ssh_root", "ssh_invalid", "ssh_fail", "ssh_preauth", "ssh_slow"} {
 				delete(st.reasons, k)
 			}
+			st.tries = [24]slowHour{}
 		}
 	case event.WebHit:
 		s.web(st, ev)
@@ -198,6 +217,29 @@ func (s *Scorer) Observe(ev event.Event) *State {
 	}
 	// login_ok счёт не снимает: иначе перебор разбавляют входами в свой аккаунт.
 	return st
+}
+
+// slow — v0.8.4: перебор не спеша. Попытка раз в час остывает раньше, чем
+// приходит следующая, и по баллам такой адрес не банился никогда.
+func (s *Scorer) slow(st *State, t time.Time) {
+	if s.SlowSSH <= 0 {
+		return
+	}
+	h := t.Unix() / 3600
+	x := &st.tries[h%24]
+	if x.hour != h {
+		*x = slowHour{hour: h}
+	}
+	x.n++
+	n := 0
+	for _, y := range st.tries {
+		if y.hour > h-24 && y.hour <= h {
+			n += y.n
+		}
+	}
+	if n >= s.SlowSSH && st.reasons["ssh_slow"] == nil {
+		s.add(st, t, "ssh_slow", "перебор по SSH не спеша: "+itoa(n)+" попыток за сутки", s.T.Ban)
+	}
 }
 
 func (s *Scorer) web(st *State, ev event.Event) {
@@ -301,7 +343,7 @@ func (s *Scorer) Attacked(ip netip.Addr, t time.Time) bool {
 		return false
 	}
 	for k, a := range st.reasons {
-		if k == "rate" || k == "404" || k == "dc" || k == "scan" {
+		if k == "rate" || k == "404" || k == "dc" || k == "repeat" || k == "scan" {
 			continue
 		}
 		if s.decay(a.points, a.at, t) > 0.5 {
@@ -319,6 +361,7 @@ func (s *Scorer) GenuineBot(ip netip.Addr, t time.Time) {
 	delete(st.reasons, "rate")
 	delete(st.reasons, "404")
 	delete(st.reasons, "dc") // поисковики живут в облаках Google и Microsoft
+	delete(st.reasons, "repeat")
 }
 
 func (s *Scorer) add(st *State, t time.Time, key, text string, pts float64) {
@@ -333,6 +376,14 @@ func (s *Scorer) add(st *State, t time.Time, key, text string, pts float64) {
 	a.points = s.decay(a.points, a.at, t) + pts
 	a.at, a.text = t, text
 	a.count++
+	if !st.pastOK && s.Past != nil && key != "dc" {
+		st.pastOK = true
+		if st.BotOK != bots.Genuine {
+			if p, txt := s.Past(st.IP, t); p > 0 {
+				s.add(st, t, "repeat", txt, p)
+			}
+		}
+	}
 	if !st.geoDone && s.Geo != nil && key != "dc" {
 		st.geoDone = true
 		if st.BotOK != bots.Genuine {
@@ -409,6 +460,8 @@ func (s *Scorer) Level(score float64) Level {
 func (s *Scorer) Reset(ip netip.Addr) {
 	if st := s.ips[ip]; st != nil {
 		st.reasons = map[string]*acc{}
+		// v0.8.4: вернулся после бана — прошлое и сеть хостинга в счёт заново.
+		st.geoDone, st.pastOK, st.tries = false, false, [24]slowHour{}
 	}
 }
 

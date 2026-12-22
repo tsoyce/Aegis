@@ -6,10 +6,13 @@ package web
 // Меню и вкладки строятся здесь по имени страницы, шаблоны их не знают.
 
 import (
+	"fmt"
 	"net/http"
 	"net/netip"
 	"strings"
 	"time"
+
+	"github.com/tsoyce/aegis/internal/allow"
 )
 
 type navTab struct {
@@ -75,20 +78,13 @@ func ownViewer(s *Server, r *http.Request) bool {
 
 // allowPage — v0.7: белый список в одном месте (раньше — на двух экранах).
 func (s *Server) allowPage(w http.ResponseWriter, r *http.Request) {
-	notes := map[string]string{}
-	if al, err := s.S.Allows(); err == nil {
-		for _, a := range al {
-			notes[a[0]] = a[1]
-		}
+	type row struct {
+		CIDR, Note, Source string
+		Can                bool // можно убрать из панели
 	}
-	type row struct{ CIDR, Note string }
 	var rows []row
-	for _, p := range s.E.Allow.Prefixes() {
-		n, ok := notes[p.String()]
-		if !ok {
-			n = "из конфига"
-		}
-		rows = append(rows, row{p.String(), n})
+	for _, x := range s.E.Allow.Entries() {
+		rows = append(rows, row{x.Prefix.String(), x.Note, string(x.Source), x.Source == allow.Panel})
 	}
 	ip := viewer(r)
 	own, why := s.E.Allow.Allowed(ip)
@@ -98,23 +94,42 @@ func (s *Server) allowPage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) allowAdd(w http.ResponseWriter, r *http.Request) {
 	v := strings.TrimSpace(r.FormValue("cidr"))
-	note := strings.TrimSpace(r.FormValue("note"))
-	if note == "" {
-		note = "из панели"
-	}
-	msg := "Добавлено в белый список"
-	if _, err := netip.ParsePrefix(v); err != nil {
-		if _, err := netip.ParseAddr(v); err != nil {
-			msg = "Не похоже на адрес или сеть: " + v
-			http.Redirect(w, r, "/allow?m="+urlq(msg), http.StatusSeeOther)
-			return
+	act, msg, err := "allow", "Добавлено в белый список", error(nil)
+	if r.FormValue("do") == "remove" {
+		act, msg = "allow_del", "Убрано из белого списка: "+v
+		err = s.allowRemove(viewer(r), v)
+	} else {
+		note := strings.TrimSpace(r.FormValue("note"))
+		if note == "" {
+			note = "из панели"
 		}
+		err = s.E.AddAllow(v, note)
 	}
-	if err := s.E.AddAllow(v, note); err != nil {
+	if err != nil {
 		msg = err.Error()
 	}
-	s.E.Audit(s.session(r).Sub, "allow", v, msg)
+	s.E.Audit(s.session(r).Sub, act, v, msg)
 	http.Redirect(w, r, "/allow?m="+urlq(msg), http.StatusSeeOther)
+}
+
+// allowRemove — v0.8.4. Последнюю запись, под которой пришёл сам нажавший,
+// при включённой защите не убрать: следующей опечатки в пароле хватило бы,
+// чтобы запереть себя.
+func (s *Server) allowRemove(from netip.Addr, v string) error {
+	p, err := allow.ParsePrefix(v)
+	if err != nil {
+		return err
+	}
+	if s.E.Enforcing() && p.Contains(from) {
+		other := false
+		for _, x := range s.E.Allow.Entries() {
+			other = other || x.Prefix.Contains(from) && !(x.Prefix == p && x.Source == allow.Panel)
+		}
+		if !other {
+			return fmt.Errorf("под этой записью вы сейчас вошли (%s): сначала добавьте другую или отключите защиту", from)
+		}
+	}
+	return s.E.RemoveAllow(v)
 }
 
 // auditPage — v0.7: журнал действий отдельно от «Здоровья».
