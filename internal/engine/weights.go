@@ -56,9 +56,12 @@ type WeightAdvice struct {
 	Suggest    float64 // совет (= Weight, если менять не нужно)
 	// Адресов с этой причиной: подтверждённых, своих, без исхода.
 	Bad, Good, Unknown int
-	// Сейчас и с советом: банов подтверждённых и своих.
-	BanBad, BanGood, NewBad, NewGood int
-	Text                             string
+	// Сейчас и с советом: банов подтверждённых, своих и без исхода.
+	BanBad, BanGood, BanUnknown, NewBad, NewGood, NewUnknown int
+	// Raise — подъём выгоден, но своих в истории мало: проверить его на
+	// ошибки нельзя, поэтому это только сведение, не совет (v0.9.1, замер 22.12).
+	Raise float64
+	Text  string
 }
 
 // WeightReport — итог советов.
@@ -70,6 +73,7 @@ type WeightReport struct {
 	BanGood  int // сейчас забанено своих (ошибки)
 	Advice   []WeightAdvice
 	Computed time.Time
+	First    time.Time // самое раннее событие повтора: истории может быть меньше запрошенного
 }
 
 // collector собирает снимки во время повтора.
@@ -193,48 +197,48 @@ func advise(shots map[netip.Addr]*shot, out map[netip.Addr]outcome, w map[string
 		if a.Bad+a.Good == 0 {
 			continue
 		}
-		count := func(m float64) (bb, bg int) {
+		count := func(m float64) (bb, bg, bu int) {
 			for ip, s := range shots {
-				if _, ok := s.pts[k]; !ok {
-					if banned(s, "", 1) {
-						switch out[ip] {
-						case bad:
-							bb++
-						case good:
-							bg++
-						}
-					}
-					continue
-				}
-				if banned(s, k, m) {
+				if banned(s, k, m) { // без причины k множитель ничего не меняет
 					switch out[ip] {
 					case bad:
 						bb++
 					case good:
 						bg++
+					default:
+						bu++
 					}
 				}
 			}
 			return
 		}
-		a.BanBad, a.BanGood = count(1)
+		a.BanBad, a.BanGood, a.BanUnknown = count(1)
 		// Цель: больше подтверждённых банов, меньше своих; ошибка на своём
 		// стоит adviseTrade подтверждённых. Новых ошибок на своих — никогда.
-		best, bb, bg := 1.0, a.BanBad, a.BanGood
-		gain := func(nb, ng int) int { return nb - adviseTrade*ng }
+		// Адрес без исхода, которого правка начинает банить, — риск: среди
+		// них бывают люди (замер 22.12: у ssh_preauth 276 без исхода). Он
+		// стоит одного подтверждённого бана.
+		best, bb, bg, bu := 1.0, a.BanBad, a.BanGood, a.BanUnknown
+		gain := func(nb, ng, nu int) int { return nb - adviseTrade*ng - max(0, nu-a.BanUnknown) }
 		for _, m := range multipliers {
-			nb, ng := count(m)
+			nb, ng, nu := count(m)
 			if ng > a.BanGood {
 				continue
 			}
-			g, cur := gain(nb, ng), gain(bb, bg)
+			g, cur := gain(nb, ng, nu), gain(bb, bg, bu)
 			if g > cur || (g == cur && math.Abs(m-1) < math.Abs(best-1)) {
-				best, bb, bg = m, nb, ng
+				best, bb, bg, bu = m, nb, ng, nu
 			}
 		}
-		a.NewBad, a.NewGood = bb, bg
+		a.NewBad, a.NewGood, a.NewUnknown = bb, bg, bu
 		if best != 1 && (a.BanGood-bg >= adviseMinGain || bb-a.BanBad >= adviseMinGain) {
-			a.Suggest = math.Round(a.Weight * best)
+			// Поднять вес можно советовать, только если в истории хватает своих:
+			// иначе «ошибок на своих 0 → 0» ничего не доказывает.
+			if best > 1 && r.Good < adviseMinGood {
+				a.Raise = math.Round(a.Weight * best)
+			} else {
+				a.Suggest = math.Round(a.Weight * best)
+			}
 		}
 		a.Text = adviceText(a)
 		r.Advice = append(r.Advice, a)
@@ -252,16 +256,21 @@ const (
 	// adviseTrade — сколько подтверждённых банов можно отдать за одну
 	// снятую ошибку на своих: ошибка на своём дороже пропуска сканера.
 	adviseTrade = 3
+	// adviseMinGood — своих адресов с исходом, чтобы советовать подъём.
+	adviseMinGood = 20
 )
 
 func adviceText(a WeightAdvice) string {
 	switch {
+	case a.Raise > 0:
+		return fmt.Sprintf("подъём %s с %.0f до %.0f дал бы подтверждённых банов %d → %d (без исхода %d → %d), но своих в истории мало — проверить на ошибки нельзя",
+			a.Field, a.Weight, a.Raise, a.BanBad, a.NewBad, a.BanUnknown, a.NewUnknown)
 	case a.Suggest < a.Weight:
 		return fmt.Sprintf("снизить %s с %.0f до %.0f: ошибок на своих %d → %d, подтверждённых банов %d → %d",
 			a.Field, a.Weight, a.Suggest, a.BanGood, a.NewGood, a.BanBad, a.NewBad)
 	case a.Suggest > a.Weight:
-		return fmt.Sprintf("поднять %s с %.0f до %.0f: подтверждённых банов %d → %d, ошибок на своих %d → %d",
-			a.Field, a.Weight, a.Suggest, a.BanBad, a.NewBad, a.BanGood, a.NewGood)
+		return fmt.Sprintf("поднять %s с %.0f до %.0f: подтверждённых банов %d → %d, ошибок на своих %d → %d, без исхода %d → %d",
+			a.Field, a.Weight, a.Suggest, a.BanBad, a.NewBad, a.BanGood, a.NewGood, a.BanUnknown, a.NewUnknown)
 	}
 	return fmt.Sprintf("%s = %.0f — менять не нужно", a.Field, a.Weight)
 }
@@ -279,18 +288,27 @@ func weightsOf(w score.Weights) map[string]float64 {
 // Print — отчёт для `aegis learn weights`.
 func (r WeightReport) Print(w io.Writer) {
 	fmt.Fprintf(w, "Советы по весам правил (порог бана %.0f)\n", r.Ban)
+	if !r.First.IsZero() {
+		fmt.Fprintf(w, "  история в базе с %s\n", r.First.Format("02.01 15:04"))
+	}
+	if r.Good < adviseMinGood {
+		fmt.Fprintf(w, "  своих адресов с исходом %d (нужно %d): подъём весов не советую — проверить его на ошибки нечем\n", r.Good, adviseMinGood)
+	}
 	fmt.Fprintf(w, "  адресов с исходом: подтверждённых %d, своих %d\n", r.Bad, r.Good)
 	fmt.Fprintf(w, "  сейчас забанено: подтверждённых %d, своих %d\n\n", r.BanBad, r.BanGood)
 	changed := 0
 	for _, a := range r.Advice {
 		mark := " "
-		if a.Suggest != a.Weight {
+		switch {
+		case a.Suggest != a.Weight:
 			mark, changed = "→", changed+1
+		case a.Raise > 0:
+			mark = "?"
 		}
 		fmt.Fprintf(w, "%s %-16s подтв. %d, своих %d, без исхода %d — %s\n", mark, a.Key, a.Bad, a.Good, a.Unknown, a.Text)
 	}
 	if changed == 0 {
-		fmt.Fprintf(w, "\nМенять веса не нужно: ни одна правка не даёт хотя бы %d банов разницы без новых ошибок.\n", adviseMinGain)
+		fmt.Fprintf(w, "\nСоветов нет: ни одна правка не даёт хотя бы %d банов разницы без новых ошибок.\n", adviseMinGain)
 	} else {
 		fmt.Fprintf(w, "\nОценка по снимкам счёта; перед правкой aegis.toml проверьте повтором с новыми весами.\n")
 	}

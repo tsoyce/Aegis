@@ -72,29 +72,44 @@ func TestAdviseLower(t *testing.T) {
 	}
 }
 
-// Сканеры не добирают до бана — совет поднять; но не ценой новой ошибки.
+// Сканеры не добирают до бана — подъём выгоден. Советуем его, только когда
+// в истории хватает своих, чтобы проверить ошибки; и не ценой новой ошибки.
 func TestAdviseRaiseNoNewMistakes(t *testing.T) {
 	w := weightsOf(score.DefaultWeights())
 	bads := shots(10, 1, map[string]float64{"scan": 32, "dc": 10, "404": 20})
 	out := map[netip.Addr]outcome{}
 	mark(bads, bad, out)
-	r := advise(bads, out, w, 90)
-	a := adviceFor(r, "scan")
+	// Своих нет — только сведение (замер 22.12: «ошибок 0 → 0» при 0 своих).
+	a := adviceFor(advise(bads, out, w, 90), "scan")
+	if a.Suggest != a.Weight || a.Raise <= a.Weight || !strings.Contains(a.Text, "своих в истории мало") {
+		t.Fatalf("подъём без своих: %+v", a)
+	}
+	// Свои есть (вход по ключу, счёт от частоты) — подъём советуется.
+	calm := shots(adviseMinGood, 4, map[string]float64{"rate": 20})
+	mark(calm, good, out)
+	a = adviceFor(advise(merge(bads, calm), out, w, 90), "scan")
 	if a.Suggest <= a.Weight || a.NewBad != 10 || a.BanBad != 0 {
 		t.Fatalf("scan: %+v", a)
 	}
 	// Тот же подъём забанил бы своего — совета нет.
 	goods := shots(1, 2, map[string]float64{"scan": 32, "dc": 10, "404": 20})
 	mark(goods, good, out)
-	r = advise(merge(bads, goods), out, w, 90)
-	if a := adviceFor(r, "scan"); a.NewGood > 0 || (a.Suggest > a.Weight && a.NewGood > a.BanGood) {
+	r := advise(merge(bads, calm, goods), out, w, 90)
+	if a := adviceFor(r, "scan"); a.NewGood > a.BanGood || a.Suggest > a.Weight {
 		t.Fatalf("подъём ценой ошибки: %+v", a)
+	}
+	// Подъём банит больше адресов без исхода, чем находит подтверждённых, — нет.
+	unk := shots(15, 5, map[string]float64{"scan": 32, "dc": 10, "404": 20})
+	r = advise(merge(bads, calm, unk), out, w, 90)
+	if a := adviceFor(r, "scan"); a.Suggest > a.Weight || a.Raise > 0 {
+		t.Fatalf("подъём ценой незнакомых: %+v", a)
 	}
 	// Мелкая разница (меньше трёх банов) — не повод.
 	few := shots(2, 3, map[string]float64{"scan": 32, "dc": 10, "404": 20})
 	out2 := map[netip.Addr]outcome{}
 	mark(few, bad, out2)
-	if a := adviceFor(advise(few, out2, w, 90), "scan"); a.Suggest != a.Weight {
+	mark(calm, good, out2)
+	if a := adviceFor(advise(merge(few, calm), out2, w, 90), "scan"); a.Suggest != a.Weight || a.Raise != 0 {
 		t.Fatalf("совет из-за двух адресов: %+v", a)
 	}
 }
@@ -186,5 +201,16 @@ func TestSeqVerdict(t *testing.T) {
 		if v := seqVerdict(c.r); !strings.Contains(v, c.want) {
 			t.Errorf("%+v: %q", c.r, v)
 		}
+	}
+}
+
+// В шапке повтора — начало истории в базе, а не запрошенное «-since».
+func TestReplayFrom(t *testing.T) {
+	asked := time.Date(2026, 12, 8, 17, 53, 0, 0, time.UTC)
+	first := time.Date(2026, 12, 15, 21, 2, 0, 0, time.UTC)
+	var b strings.Builder
+	ReplayResult{From: asked, To: first.Add(7 * 24 * time.Hour), Weights: WeightReport{First: first}}.Print(&b)
+	if !strings.Contains(b.String(), "Повтор на истории: 15.12 21:02") {
+		t.Fatalf("шапка: %.120s", b.String())
 	}
 }

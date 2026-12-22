@@ -89,6 +89,7 @@ func replay(cfg config.Config, st *store.Store, since, now time.Time) (ReplayRes
 	col := newCollector(e.Scorer)
 	e.onScore = col.observe
 	seq := newSeqProbe()
+	var first time.Time
 	e.Learn.OnSiege = func(bool, int, float64, bool) { r.Sieges++ }
 	// Ручные снятия банов — метки «ошибка», расставим по времени.
 	type lift struct {
@@ -111,6 +112,9 @@ func replay(cfg config.Config, st *store.Store, since, now time.Time) (ReplayRes
 	lastHour := time.Time{}
 	err = st.EachEvent(since, func(row store.Row) error {
 		cur = row.TS
+		if first.IsZero() {
+			first = row.TS
+		}
 		if row.TS.After(now) {
 			return nil
 		}
@@ -156,6 +160,7 @@ func replay(cfg config.Config, st *store.Store, since, now time.Time) (ReplayRes
 	out := outcomes(e.Learn.KeptL)
 	r.Weights = advise(col.shots, out, weightsOf(cfg.Score.Weights), cfg.Score.Thresholds.Ban)
 	r.Weights.Computed = now
+	r.Weights.First = first
 	r.Seq = seq.measure(out)
 	seen := map[string]bool{}
 	for _, l := range e.Learn.KeptL {
@@ -176,7 +181,11 @@ func replay(cfg config.Config, st *store.Store, since, now time.Time) (ReplayRes
 func (r ReplayResult) Print(w io.Writer) {
 	pct := func(x float64) string { return fmt.Sprintf("%.0f%%", x*100) }
 	m := r.Metrics
-	fmt.Fprintf(w, "Повтор на истории: %s — %s\n", r.From.Format("02.01 15:04"), r.To.Format("02.01 15:04"))
+	from := r.From
+	if f := r.Weights.First; !f.IsZero() && f.After(from) {
+		from = f // v0.9.1: истории меньше запрошенного — показываем, сколько есть
+	}
+	fmt.Fprintf(w, "Повтор на истории: %s — %s\n", from.Format("02.01 15:04"), r.To.Format("02.01 15:04"))
 	fmt.Fprintf(w, "  событий %d, адресов %d, ночей %d\n", r.Events, r.IPs, r.Nights)
 	fmt.Fprintf(w, "  модель %d: признаков %d, действуют %d\n", r.Last.Model, r.Last.Features, r.Last.Active)
 	fmt.Fprintf(w, "  метки: плохих адресов %d, хороших %d (стаж в повторе не считается)\n\n", r.Bad, r.Good)
