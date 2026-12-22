@@ -174,7 +174,7 @@ type BridgePeer struct {
 	Name   string `toml:"name"`
 	Secret string `toml:"secret"`
 	// v0.8.1 «Шлюз»: постоянный номер сервера (2, 3, …) — из него адрес
-	// панели aegis-<номер>.tsoy.in — и адрес обратного SSH-туннеля к его
+	// панели aegis-<номер>.example.com — и адрес обратного SSH-туннеля к его
 	// панели на этом сервере (127.0.0.1:8792). Пусто — панель не открывается.
 	Number int    `toml:"number"`
 	Tunnel string `toml:"tunnel"`
@@ -316,7 +316,7 @@ func (c Config) validateBridge() error {
 			return fmt.Errorf("bridge.peers %s: tunnel — адрес на петле, например 127.0.0.1:8792", p.Name)
 		}
 		if !strings.HasPrefix(b.PanelURL, "https://") || strings.Count(b.NodeHost, "%d") != 1 {
-			return fmt.Errorf("bridge: для панелей вторых серверов нужны panel_url (https://…) и node_host с %%d, например aegis-%%d.tsoy.in")
+			return fmt.Errorf("bridge: для панелей вторых серверов нужны panel_url (https://…) и node_host с %%d, например aegis-%%d.example.com")
 		}
 	}
 	for _, p := range b.Peers {
