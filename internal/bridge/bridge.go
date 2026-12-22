@@ -88,6 +88,12 @@ type Snapshot struct {
 	Control []string `json:"control,omitempty"`
 	Acks    []Ack    `json:"acks,omitempty"`
 
+	// v0.8.2: общие настройки — принимает ли их сервер, какая версия
+	// применена и ошибка последней попытки.
+	Follow          bool   `json:"follow,omitempty"`
+	SettingsVersion string `json:"settings_version,omitempty"`
+	SettingsErr     string `json:"settings_err,omitempty"`
+
 	// v0.7 «Общий опыт»: свежие улики этого сервера (intel.go).
 	Intel []Intel `json:"intel,omitempty"`
 }
@@ -201,6 +207,12 @@ type Sender struct {
 	done     doneLog
 	again    bool
 
+	// v0.8.2: общие настройки с основной панели.
+	Follow        bool
+	ApplySettings func(Settings) error
+	SharedPath    string
+	shared        SharedState
+
 	// v0.7 «Общий опыт»: TakeIntel — свежие улики этого сервера для снимка;
 	// IntelBack — вернуть их в очередь, если снимок не дошёл; OnIntel —
 	// улики других серверов из подписанного ответа основной панели.
@@ -221,6 +233,10 @@ func (s *Sender) Push(ctx context.Context) error {
 	snap.At = time.Now().UTC()
 	snap.Control = s.ControlKinds()
 	snap.Acks = s.takeAcks()
+	if sh := s.Shared(); s.Follow {
+		snap.Follow, snap.SettingsVersion = true, sh.Settings.Version
+		snap.SettingsErr = cut(sh.Err, 200)
+	}
 	if s.TakeIntel != nil {
 		snap.Intel = s.TakeIntel()
 	}
@@ -244,6 +260,7 @@ func (s *Sender) Push(ctx context.Context) error {
 	resp, err := c.Do(req)
 	var reply struct {
 		Commands []Command `json:"commands"`
+		Settings *Settings `json:"settings"`
 		Intel    []Intel   `json:"intel"`
 		IntelSig string    `json:"intel_sig"`
 	}
@@ -262,6 +279,7 @@ func (s *Sender) Push(ctx context.Context) error {
 		if len(reply.Commands) > maxPending {
 			reply.Commands = reply.Commands[:maxPending]
 		}
+		s.takeSettings(reply.Settings)
 		if s.handle(reply.Commands) {
 			s.mu.Lock()
 			s.again = true
@@ -532,5 +550,16 @@ func (r *Receiver) check(say func(string)) {
 	r.mu.Unlock()
 	for _, m := range msgs {
 		say(m)
+	}
+}
+
+// Shift сдвигает время последнего снимка сервера (для тестов: снимки
+// чаще MinGap не принимаются).
+func (r *Receiver) Shift(name string, d time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s, ok := r.seen[name]; ok {
+		s.Snap.At = s.Snap.At.Add(d)
+		r.seen[name] = s
 	}
 }

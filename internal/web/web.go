@@ -84,6 +84,16 @@ func New(e *engine.Engine) (*Server, error) {
 		}
 		s.Sender.Exec = s.execCommand
 		s.Sender.DonePath = filepath.Join(e.Cfg.DataDir, "bridge_done.json")
+		// v0.8.2: общие настройки с основной панели.
+		s.Sender.Follow = b.Follow
+		s.Sender.SharedPath = filepath.Join(e.Cfg.DataDir, "shared.json")
+		s.Sender.ApplySettings = s.applyShared
+		if st, ok := bridge.LoadShared(s.Sender.SharedPath); ok && b.Follow {
+			if err := s.applyShared(st.Settings); err != nil {
+				st.Err = "после перезапуска: " + err.Error()
+			}
+			s.Sender.SetShared(st)
+		}
 		if e.Cfg.Bridge.Intel {
 			s.Sender.TakeIntel = func() []bridge.Intel { return toIntel(e.Learn.TakeIntel(bridge.MaxIntel)) }
 			s.Sender.IntelBack = func(xs []bridge.Intel) { e.Learn.IntelBack(fromIntel(xs)) }
@@ -227,7 +237,9 @@ func (s *Server) Panel() http.Handler {
 	m.HandleFunc("POST /v1/events", s.site(s.apiEvents))
 	m.HandleFunc("POST /v1/check", s.site(s.apiCheck))
 	m.HandleFunc("GET /v1/ip/{ip}", s.site(s.apiIP))
-	return secure(s.gate(m))
+	// v0.8.1 «Шлюз»: вход в панели вторых серверов.
+	m.HandleFunc("GET /node/{num}/enter", s.auth(s.nodeEnter))
+	return secure(s.gate(s.withNodes(m)))
 }
 
 // Control — обработчик для unix-сокета (только root): управление из CLI.
@@ -310,6 +322,10 @@ type session struct {
 }
 
 func (s *Server) session(r *http.Request) session {
+	// v0.8.1 «Шлюз»: на втором сервере — человек, вошедший в основную панель.
+	if u := s.proxied(r); u != "" {
+		return session{Sub: u, Issued: time.Now(), Raw: "proxy|" + u}
+	}
 	c, err := r.Cookie("aegis")
 	if err != nil {
 		return session{}
@@ -917,6 +933,18 @@ func (s *Server) healthRows(now time.Time) []hrow {
 			v, bad = "последняя отправка принята "+ago(ok), now.Sub(ok) > 5*time.Minute
 		}
 		add("Мост", v, "данные сервера "+s.Sender.Name+" уходят на "+s.Sender.URL, bad)
+		if s.Sender.Follow {
+			sh := s.Sender.Shared()
+			v, bad := "ещё не приходили", up > 10*time.Minute
+			if sh.Settings.Version != "" {
+				v, bad = fmt.Sprintf("версия %s, применены %s: белый список %d, правил %d", sh.Settings.Version, ago(sh.Applied), len(sh.Settings.Allow), len(sh.Settings.Rules)), false
+			}
+			d := "пороги, веса, лестница банов, белый список и правила путей — с основного сервера"
+			if sh.Err != "" {
+				d, bad = "ошибка: "+sh.Err, true
+			}
+			add("Общие настройки", v, d, bad)
+		}
 	}
 	if s.Bridge.Enabled() {
 		var lost []string

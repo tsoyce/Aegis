@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -232,4 +233,55 @@ func TestExecCommand(t *testing.T) {
 	if _, err := cmd("shell", "id", "", ""); err == nil {
 		t.Fatal("неизвестная команда выполнена")
 	}
+}
+
+func TestSharedSettings(t *testing.T) {
+	main := setupBridge(t)
+	main.E.Cfg.Allow.CIDRs = append(main.E.Cfg.Allow.CIDRs, "203.0.113.0/24")
+	h := main.Panel()
+	// Сервер не принимает настройки — их нет в ответе.
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, pushReq(t, bridge.Snapshot{}, peerSecret, "203.0.113.50"))
+	if strings.Contains(w.Body.String(), `"settings"`) {
+		t.Fatal("настройки ушли серверу без follow")
+	}
+	seenAt(main, -time.Minute)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, pushReq(t, bridge.Snapshot{Follow: true}, peerSecret, "203.0.113.50"))
+	var reply struct {
+		Settings *bridge.Settings `json:"settings"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &reply)
+	if reply.Settings == nil || reply.Settings.Verify(peerSecret, "vpn") != nil {
+		t.Fatalf("настройки в ответе: %s", w.Body)
+	}
+	// Второй сервер применяет.
+	peer, e := setup(t)
+	if err := peer.applyShared(*reply.Settings); err != nil {
+		t.Fatal(err)
+	}
+	if ok, why := e.Allow.Allowed(netip.MustParseAddr("203.0.113.9")); !ok || why != engine.SharedNote {
+		t.Fatalf("общий белый список: %v %q", ok, why)
+	}
+	// Та же версия у сервера — не шлём снова.
+	seenAt(main, -time.Minute)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, pushReq(t, bridge.Snapshot{Follow: true, SettingsVersion: reply.Settings.Version}, peerSecret, "203.0.113.50"))
+	if strings.Contains(w.Body.String(), `"settings"`) {
+		t.Fatal("одинаковая версия отправлена снова")
+	}
+	// Основная убрала сеть — у второго она тоже уходит, свои записи остаются.
+	reply.Settings.Allow = []string{"192.0.2.1/32"}
+	peer.applyShared(*reply.Settings)
+	if ok, _ := e.Allow.Allowed(netip.MustParseAddr("203.0.113.9")); ok {
+		t.Fatal("убранная сеть осталась")
+	}
+	if ok, _ := e.Allow.Allowed(netip.MustParseAddr("198.51.100.7")); !ok {
+		t.Fatal("свой белый список второго сервера пропал")
+	}
+}
+
+// seenAt сдвигает последний снимок vpn назад: снимки чаще MinGap не принимаются.
+func seenAt(s *Server, d time.Duration) {
+	s.Bridge.Shift("vpn", d)
 }

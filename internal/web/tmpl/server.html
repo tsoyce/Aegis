@@ -3,6 +3,7 @@
 <a class="crumb" href="/servers">← Серверы</a>
 <header class="ph"><div><h1>{{$c.Title}}{{if $c.Label}} <span class="mute small">{{$c.Name}}</span>{{end}}</h1>{{with $c.Snap}}<p class="sub">{{.Host}} · Aegis {{.Version}} · работает с {{date .Started}}</p>{{end}}</div>{{with $c.Snap}}<span class="pill {{if eq .Mode "enforce"}}ok{{else if eq .Mode "paused"}}bad{{else}}warn{{end}}">{{template "i" "shield"}}{{if eq .Mode "enforce"}}Защита включена{{else if eq .Mode "paused"}}Пауза{{else}}Наблюдение{{end}}</span>{{end}}</header>
 {{with .Msg}}<p class="banner ok">{{template "i" "check"}}<span>{{.}}</span></p>{{end}}
+{{with $c.NodeURL}}<p class="banner ok"><span>Вся панель этого сервера: лента гостей, карточки адресов, боты, здоровье.</span> <a class="btn pri sm" href="{{.}}">Открыть панель сервера →</a></p>{{end}}
 {{if $c.Self}}<p class="banner ok"><span>Это сервер, на котором открыта панель. Управление — в разделах <a href="/mode">Режим</a>, <a href="/bans">Баны</a>, <a href="/allow">Белый список</a>, здоровье — во вкладке <a href="/health">Здоровье</a>.</span></p>{{else if not $c.Snap}}<p class="banner"><span>Снимков с этого сервера ещё не было. Проверь <code>[bridge]</code> на нём и <code>journalctl -u aegis</code>.</span></p>{{else if $c.Stale}}<p class="banner bad"><span>Нет связи: последние данные пришли {{date $c.Seen}}. Команды дойдут, когда сервер вернётся (если не пройдёт 15 минут).</span></p>{{else}}<p class="banner ok"><span>На связи: данные пришли {{ago $c.Seen}}{{with $c.From}} с {{.}}{{end}}.</span></p>{{end}}
 
 
@@ -66,11 +67,12 @@
   <button class="btn sm"{{if not $.Trusted}} disabled title="Только с доверенного места"{{end}}>Добавить</button>
 </form>
 {{end}}
-<p class="mute small">Команда уйдёт, когда сервер в следующий раз пришлёт данные (раз в минуту), итог — в журнале ниже. Свою панель этого сервера можно открыть через SSH-туннель: <code>ssh -L 8791:127.0.0.1:8790 root@{{if $c.From}}{{$c.From}}{{else}}сервер{{end}}</code>, затем http://127.0.0.1:8791.</p>
+<p class="mute small">Команда уйдёт, когда сервер в следующий раз пришлёт данные (раз в минуту), итог — в журнале ниже. {{if not $c.NodeURL}}Свою панель этого сервера можно открыть через SSH-туннель: <code>ssh -L 8791:127.0.0.1:8790 root@{{if $c.From}}{{$c.From}}{{else}}сервер{{end}}</code>, затем http://127.0.0.1:8791.{{end}}</p>
 </div>
 {{end}}
 
 {{if not $c.Self}}
+{{if not $c.Self}}{{with $c.Snap}}<div class="card"><h2>Общие настройки</h2><p class="mute small">{{if not .Follow}}Этот сервер не принимает настройки основного. Включить — на нём <code>[bridge] follow = true</code> и перезапуск.{{else if .SettingsErr}}Ошибка при последнем применении: {{.SettingsErr}}{{else if eq .SettingsVersion $.SharedVersion}}Совпадают с основным сервером (версия {{.SettingsVersion}}): белый список, правила путей, пороги и веса, лестница банов.{{else}}Ждут применения: сервер получит их со следующими данными (версия {{$.SharedVersion}}, у сервера {{if .SettingsVersion}}{{.SettingsVersion}}{{else}}ещё нет{{end}}).{{end}}</p></div>{{end}}{{end}}
 <div class="card"><h2>Журнал команд</h2><div class="list">
 {{range .History}}<div class="li"><span>{{date .Issued}}</span><b>{{.KindText}}</b><span class="ip">{{.Arg}}{{with .TTL}} · {{.}}{{end}}</span><span class="chip {{if eq .Status "ok"}}c-ok{{else if eq .Status "wait"}}c-w{{else}}c-ban{{end}}">{{.StatusText}}</span><span class="mute grow">{{.By}} с {{.From}}{{with .Msg}} — {{.}}{{end}}</span></div>
 {{else}}<p class="empty">Команд ещё не было.</p>{{end}}

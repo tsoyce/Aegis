@@ -146,6 +146,10 @@ func (s *Server) apiBridge(w http.ResponseWriter, r *http.Request) {
 		if s.Relay != nil {
 			s.exchangeIntel(name, body, reply)
 		}
+		// v0.8.2: общие настройки — если сервер их принимает и у него другая версия.
+		if st := s.settingsFor(name); st != nil {
+			reply["settings"] = st
+		}
 		writeJSON(w, 202, reply)
 	case errors.Is(err, bridge.ErrUnknown):
 		log.Printf("мост: отклонён снимок %q с %s: подпись", name, viewer(r))
@@ -166,6 +170,7 @@ type serverCard struct {
 	Stale   bool
 	From    string
 	Control map[string]bool
+	NodeURL string // v0.8.1: адрес панели этого сервера через основную
 }
 
 // Title — как сервер называется на экране.
@@ -195,7 +200,7 @@ func (s *Server) peerCards() []serverCard {
 	labels := s.Bridge.Labels()
 	var out []serverCard
 	for _, p := range s.Bridge.List() {
-		c := serverCard{Name: p.Name, Label: labels[p.Name], Stale: p.Stale, Control: map[string]bool{}}
+		c := serverCard{Name: p.Name, Label: labels[p.Name], Stale: p.Stale, Control: map[string]bool{}, NodeURL: s.NodeURL(p.Name)}
 		if p.Seen != nil {
 			snap := p.Seen.Snap
 			c.Snap, c.Seen, c.From = &snap, p.Seen.Received, p.Seen.From
@@ -222,7 +227,9 @@ func (s *Server) serverPage(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	for _, c := range s.cards() {
 		if c.Name == name {
-			data := map[string]any{"Title": c.Title(), "C": c, "Msg": r.URL.Query().Get("m"),
+			sh := s.sharedSettings()
+			sh.Seal("", "")
+			data := map[string]any{"Title": c.Title(), "C": c, "SharedVersion": sh.Version, "Msg": r.URL.Query().Get("m"),
 				"Trusted": s.trusted(r).OK}
 			if !c.Self {
 				data["History"] = s.Bridge.History(name)

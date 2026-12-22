@@ -118,3 +118,27 @@ func localAddrs() []netip.Addr {
 	}
 	return out
 }
+
+// SetGroup заменяет все записи с пометкой note на cidrs (v0.8.2: белый
+// список с основного сервера). Остальные записи не трогаются. Неверная
+// запись — ошибка, и список остаётся прежним.
+func (l *List) SetGroup(note string, cidrs []string) error {
+	var add []entry
+	for _, c := range cidrs {
+		p, err := ParsePrefix(c)
+		if err != nil {
+			return err
+		}
+		add = append(add, entry{p, note})
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	keep := l.pfx[:0:0]
+	for _, e := range l.pfx {
+		if e.note != note {
+			keep = append(keep, e)
+		}
+	}
+	l.pfx = append(keep, add...)
+	return nil
+}
