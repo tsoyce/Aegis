@@ -69,7 +69,7 @@ func (l *Learner) Load(now time.Time) error {
 	}
 	l.model.Version, l.lastSleep = ver, at
 	if ver > 0 {
-		// v0.8.2: страж судит и при запуске — снимок мог быть сделан прежней
+		// v0.8.3: страж судит и при запуске — снимок мог быть сделан прежней
 		// версией с прежними правилами (VPN 20.12: пусто при 1 поднятом).
 		l.model.Frozen = l.guard(now)
 	}
@@ -239,7 +239,7 @@ func (l *Learner) Sleep(now time.Time) SleepStats {
 		}
 		done := map[string]bool{}
 		for _, k := range keys {
-			if done[k] || detector(k) == "" {
+			if done[k] || detector(k) == "" || (k == net && l.proxy(asn)) {
 				continue
 			}
 			done[k] = true
@@ -475,7 +475,7 @@ func Verdict(m Metrics, minRaised int) string {
 	case m.FalseSafe > 0:
 		return fmt.Sprintf("поднят свой адрес (%d за 14 дней)", m.FalseSafe)
 	case m.Raised < minRaised:
-		// v0.8.2: почти пустая модель (новый сервер) не судима — замер на
+		// v0.8.3: почти пустая модель (новый сервер) не судима — замер на
 		// VPN 20.12: 1 поднятый из 1, «100%», и совет открывался.
 		return fmt.Sprintf("мало данных: опыт поднял %d адресов за 14 дней, для решения нужно %d", m.Raised, minRaised)
 	case m.Raised > 0 && m.Precision < 0.95:

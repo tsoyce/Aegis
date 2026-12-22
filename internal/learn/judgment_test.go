@@ -5,6 +5,7 @@ package learn
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -227,7 +228,7 @@ func pinned(t *testing.T, l *Learner) {
 	}
 }
 
-// v0.8.2: снимок прежней версии без заморозки — при запуске страж судит заново.
+// v0.8.3: снимок прежней версии без заморозки — при запуске страж судит заново.
 func TestGuardOnLoad(t *testing.T) {
 	st, err := store.Open(t.TempDir())
 	if err != nil {
@@ -252,5 +253,45 @@ func TestGuardOnLoad(t *testing.T) {
 	}
 	if _, err := l2.SetMode(DetPaths, ModeAdvise); !errors.Is(err, ErrFrozen) {
 		t.Fatalf("совет на почти пустой модели: %v", err)
+	}
+}
+
+// v0.8.3: /24 сетей-посредников (Cloudflare WARP и т. п.) не голосует, облака — голосуют.
+func TestProxyASNNoNetVote(t *testing.T) {
+	l := newL()
+	l.Geo = func(ip netip.Addr) (uint, bool) {
+		if ip.As4()[0] == 172 {
+			return 13335, true
+		}
+		return 16509, true
+	}
+	for i := 0; i < 20; i++ {
+		for _, ip := range []netip.Addr{ip4(172, 64, 5, i+1), ip4(203, 0, 113, i+1)} {
+			hit(l, ip, "/.env", "", t0)
+			l.Label(ip, true, 1, "rule:scan", t0.Add(time.Hour))
+		}
+	}
+	l.Sleep(t0.Add(23 * time.Hour))
+	if _, ok := l.feats[kNet+"172.64.5.0/24"]; ok {
+		t.Fatal("сеть посредника получила голоса")
+	}
+	if _, ok := l.feats[kNet+"203.0.113.0/24"]; !ok {
+		t.Fatal("облачная /24 без голосов")
+	}
+	// Баллы, набранные сетью посредника до 0.8.3, в счёт тоже не идут.
+	l.model.Points[kNet+"172.64.5.0/24"] = Point{P: 12, Bad: 30, Seen: 30}
+	d := t0.Add(24 * time.Hour)
+	hit(l, ip4(172, 64, 5, 98), "/", "", d)
+	for _, ip := range []netip.Addr{ip4(172, 64, 5, 98), ip4(172, 64, 5, 99)} {
+		for _, r := range l.Explain(ip, d).Reasons {
+			if r.Det == DetNets {
+				t.Fatalf("у адреса посредника %s причина сети: %+v", ip, r)
+			}
+		}
+	}
+	for _, r := range l.Explain(ip4(172, 64, 5, 99), t0.Add(24*time.Hour)).Reasons {
+		if r.Det == DetNets {
+			t.Fatalf("у адреса посредника причина сети: %+v", r)
+		}
 	}
 }

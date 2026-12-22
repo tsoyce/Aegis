@@ -362,7 +362,7 @@ func TestSharedASN(t *testing.T) {
 	}
 }
 
-// v0.8.2: страж на почти пустой модели держит заморозку, и панель не пускает совет.
+// v0.8.3: страж на почти пустой модели держит заморозку, и панель не пускает совет.
 func TestGuardFewData(t *testing.T) {
 	if v := Verdict(Metrics{Raised: 1, Confirmed: 1, Precision: 1}, 50); v == "" {
 		t.Fatal("1 из 1 — не повод открывать совет")
