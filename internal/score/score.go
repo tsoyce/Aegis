@@ -283,6 +283,24 @@ func (s *Scorer) FakeBot(ip netip.Addr, t time.Time, name, host string) *State {
 }
 
 // GenuineBot — поисковик подтверждён: веб-причины снимаются.
+// Attacked — v0.8.3: у адреса есть атакующая причина (сканер, перебор,
+// фальшивый бот…), а не только частота, 404 или сеть хостинга.
+func (s *Scorer) Attacked(ip netip.Addr, t time.Time) bool {
+	st := s.ips[ip]
+	if st == nil {
+		return false
+	}
+	for k, a := range st.reasons {
+		if k == "rate" || k == "404" || k == "dc" {
+			continue
+		}
+		if s.decay(a.points, a.at, t) > 0.5 {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Scorer) GenuineBot(ip netip.Addr, t time.Time) {
 	st := s.state(ip, t)
 	st.BotOK = bots.Genuine

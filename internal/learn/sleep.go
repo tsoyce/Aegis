@@ -74,6 +74,13 @@ func (l *Learner) Load(now time.Time) error {
 		l.model.Frozen = l.guard(now)
 	}
 	l.pend = pend
+	for _, lb := range append(append([]store.LearnLabel{}, hist...), pend...) {
+		if lb.Bad && strings.HasPrefix(lb.Source, "rule:") {
+			if ip, err := netip.ParseAddr(lb.IP); err == nil {
+				l.attacked[ip] = true
+			}
+		}
+	}
 	for _, lb := range hist {
 		ip, err := netip.ParseAddr(lb.IP)
 		if err != nil {
@@ -82,7 +89,7 @@ func (l *Learner) Load(now time.Time) error {
 		switch {
 		case lb.Bad && (lb.Source == "ban" || lb.Source == "manual"):
 			l.bans[ip] = append(l.bans[ip], lb.At)
-		case !lb.Bad && lb.Weight >= 0.8:
+		case !lb.Bad && lb.Weight >= 0.8 && !(lb.Source == "bot_ok" && l.attacked[ip]):
 			l.safe[ip] = lb.Source
 		case lb.Bad && strings.HasPrefix(lb.Source, "peer:") && now.Sub(lb.At) <= sightedFor:
 			if old, ok := l.sighted[ip]; !ok || lb.At.After(old.At) {

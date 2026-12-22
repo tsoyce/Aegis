@@ -647,6 +647,15 @@ func (e *Engine) applyVerdict(r verifyResult) {
 	switch r.v {
 	case bots.Genuine:
 		e.mu.Lock()
+		// v0.8.3: поисковик не ищет /.env и не перебирает пароли. Адрес, уже
+		// пойманный на атаке или в бане, поисковиком не считаем, даже если
+		// DNS сошёлся: имя могло принадлежать чужой машине в том же облаке.
+		until, banned := e.banned[r.ip]
+		if (banned && until.After(now)) || e.Scorer.Attacked(r.ip, now) {
+			e.mu.Unlock()
+			log.Printf("боты: %s назвался %s, DNS %s сошёлся, но адрес атаковал — поисковиком не считаю", r.ip, r.bot.Name, r.host)
+			return
+		}
 		e.Scorer.GenuineBot(r.ip, now)
 		e.mu.Unlock()
 		e.Learn.Label(r.ip, false, 0.8, "bot_ok", now)

@@ -138,6 +138,18 @@ func TestFakeGooglebotBanned(t *testing.T) {
 	if _, ok := f.bans[real]; ok {
 		t.Fatal("настоящий Googlebot забанен")
 	}
+	if st := e.Scorer.Get(real); st == nil || st.BotOK != bots.Genuine {
+		t.Fatal("настоящий Googlebot не отмечен поисковиком")
+	}
+	// v0.8.3: сканер с UA Googlebot, чей DNS сошёлся, поисковиком не становится.
+	scan := netip.MustParseAddr("203.0.113.6")
+	for _, p := range []string{"/.env", "/.git/config"} {
+		e.Handle(event.Event{Time: t0, Source: event.SourceWeb, Kind: event.WebHit, IP: scan, Path: p, Status: 403, UA: "Googlebot/2.1"})
+	}
+	e.applyVerdict(verifyResult{verifyJob{scan, bots.Identify("Googlebot")}, bots.Genuine, "x.example"})
+	if st := e.Scorer.Get(scan); st == nil || st.BotOK == bots.Genuine {
+		t.Fatal("атаковавший адрес признан поисковиком")
+	}
 }
 
 func TestPanicStopsBans(t *testing.T) {

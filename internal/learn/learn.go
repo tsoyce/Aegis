@@ -272,6 +272,7 @@ type Learner struct {
 	siege     siege
 	intelQ    []Sighting              // v0.7: свои свежие улики для моста
 	sighted   map[netip.Addr]Sighting // v0.7: улики других серверов
+	attacked  map[netip.Addr]bool     // v0.8.3: есть метка правил rule:* (за память слоя)
 	// OnDrift — v0.8: ночь дала резкий сдвиг, снимок закреплён.
 	OnDrift func(text string)
 	// ModesFile — v0.8: файл режимов, выбранных в панели ("" — не хранить).
@@ -285,7 +286,7 @@ func New(cfg Config) *Learner {
 	return &Learner{Cfg: cfg, ips: map[netip.Addr]*visitor{}, feats: map[string]*feature{},
 		model: Model{Points: map[string]Point{}}, labeled: map[string]int64{},
 		safe: map[netip.Addr]string{}, bans: map[netip.Addr][]time.Time{},
-		siege: siege{hist: map[int64]int{}, cur: map[netip.Addr]struct{}{}}, sighted: map[netip.Addr]Sighting{}}
+		siege: siege{hist: map[int64]int{}, cur: map[netip.Addr]struct{}{}}, sighted: map[netip.Addr]Sighting{}, attacked: map[netip.Addr]bool{}}
 }
 
 func day(t time.Time) int64 { return t.Unix() / 86400 }
@@ -554,8 +555,15 @@ func (l *Learner) label(ip netip.Addr, bad bool, w float64, source string, now t
 	if bad && (source == "ban" || source == "manual") {
 		l.bans[ip] = append(l.bans[ip], now)
 	}
-	if !bad && w >= 0.8 {
+	if !bad && w >= 0.8 && !(source == "bot_ok" && l.attacked[ip]) {
 		l.safe[ip] = source
+	}
+	// v0.8.3: «подтверждённый поисковик», пойманный на атаке, — не свой.
+	if bad && strings.HasPrefix(source, "rule:") {
+		l.attacked[ip] = true
+		if l.safe[ip] == "bot_ok" {
+			delete(l.safe, ip)
+		}
 	}
 	// v0.7: жёсткие и ручные улики уходят по мосту на другие серверы.
 	if bad && (strings.HasPrefix(source, "rule:") || source == "manual") && len(l.intelQ) < maxIntelQ {

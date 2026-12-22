@@ -295,3 +295,45 @@ func TestProxyASNNoNetVote(t *testing.T) {
 		}
 	}
 }
+
+// v0.8.3: «поисковик», пойманный правилами на атаке, своим не считается —
+// ни в памяти слоя, ни после перезапуска, ни в метриках стража.
+func TestBotOKContradicted(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	l := newL()
+	l.Store = st
+	scan, real := ip4(34, 53, 164, 103), ip4(66, 249, 66, 1)
+	hit(l, scan, "/.env", "", t0)
+	l.Label(scan, true, 1, "rule:scan", t0)
+	l.Label(scan, false, 0.8, "bot_ok", t0.Add(time.Minute))
+	l.Label(real, false, 0.8, "bot_ok", t0)
+	if l.isSafe(scan) != "" || l.isSafe(real) != "bot_ok" {
+		t.Fatalf("в памяти: сканер %q, поисковик %q", l.isSafe(scan), l.isSafe(real))
+	}
+	// Метка правил после bot_ok тоже снимает «свой».
+	late := ip4(34, 156, 210, 95)
+	l.Label(late, false, 0.8, "bot_ok", t0)
+	l.Label(late, true, 1, "rule:scan", t0.Add(time.Minute))
+	if l.isSafe(late) != "" {
+		t.Fatal("bot_ok пережил метку правил")
+	}
+	l.Flush()
+	l2 := newL()
+	l2.Store = st
+	if err := l2.Load(t0.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if l2.isSafe(scan) != "" || l2.isSafe(late) != "" || l2.isSafe(real) != "bot_ok" {
+		t.Fatalf("после перезапуска: %q %q %q", l2.isSafe(scan), l2.isSafe(late), l2.isSafe(real))
+	}
+	sh := []store.LearnShadow{{At: t0, IP: scan.String(), Extra: 30}}
+	ls, _ := st.LearnLabels(t0.Add(-time.Hour), false)
+	pend, _ := st.LearnLabels(t0.Add(-time.Hour), true)
+	if m := Compute(sh, append(ls, pend...), t0.Add(-time.Hour), t0.Add(time.Hour)); m.FalseSafe != 0 {
+		t.Fatalf("страж считает сканер своим: %+v", m)
+	}
+}
