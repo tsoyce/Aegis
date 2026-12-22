@@ -14,6 +14,7 @@ package bridge
 // добавляется к нему.
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -39,6 +40,40 @@ type Settings struct {
 	BanSteps   []string         `json:"ban_steps"`
 
 	Sig string `json:"sig,omitempty"`
+	// Sig2 — v0.9: подпись того, что пришло, а не того, что этот сервер из
+	// пришедшего понял. С Sig новый вес на основном ломал подпись у второго
+	// сервера прошлой версии, и настройки переставали приниматься вовсе.
+	Sig2 string `json:"sig2,omitempty"`
+
+	wire []byte // пришедшее, в каноническом виде
+}
+
+// UnmarshalJSON помнит пришедшее для подписи. Весов, которых отправитель ещё
+// не знает, в нём нет: у них остаётся значение по умолчанию, а не ноль.
+func (s *Settings) UnmarshalJSON(b []byte) error {
+	type plain Settings
+	p := plain{Weights: score.DefaultWeights()}
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	*s = Settings(p)
+	s.wire = canon(b)
+	return nil
+}
+
+// canon — JSON без подписей, версии и времени, ключи по алфавиту.
+func canon(b []byte) []byte {
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.UseNumber()
+	m := map[string]any{}
+	if d.Decode(&m) != nil {
+		return nil
+	}
+	for _, k := range []string{"version", "at", "sig", "sig2"} {
+		delete(m, k)
+	}
+	out, _ := json.Marshal(m)
+	return out
 }
 
 type RuleSync struct {
@@ -47,7 +82,7 @@ type RuleSync struct {
 }
 
 func (s Settings) body() []byte {
-	s.Sig, s.Version, s.At = "", "", time.Time{}
+	s.Sig, s.Sig2, s.Version, s.At = "", "", "", time.Time{}
 	b, _ := json.Marshal(s)
 	return b
 }
@@ -56,20 +91,33 @@ func (s Settings) body() []byte {
 func (s *Settings) Seal(secret, peer string) {
 	h := sha256.Sum256(s.body())
 	s.Version = hex.EncodeToString(h[:8])
-	s.Sig = settingsSig(secret, peer, s.Version, s.body())
+	s.Sig = settingsSig("aegis-settings-v1", secret, peer, s.Version, s.body())
+	s.Sig2 = settingsSig("aegis-settings-v2", secret, peer, s.Version, canon(s.body()))
 }
 
-func settingsSig(secret, peer, version string, body []byte) string {
+func (s Settings) signed(secret, peer string) bool {
+	if s.Sig2 != "" {
+		w := s.wire
+		if w == nil {
+			w = canon(s.body())
+		}
+		return s.Version != "" && hmac.Equal([]byte(s.Sig2), []byte(settingsSig("aegis-settings-v2", secret, peer, s.Version, w)))
+	}
+	h := sha256.Sum256(s.body()) // основная до v0.9
+	return s.Version == hex.EncodeToString(h[:8]) &&
+		hmac.Equal([]byte(s.Sig), []byte(settingsSig("aegis-settings-v1", secret, peer, s.Version, s.body())))
+}
+
+func settingsSig(kind, secret, peer, version string, body []byte) string {
 	m := hmac.New(sha256.New, []byte(secret))
-	fmt.Fprintf(m, "aegis-settings-v1\n%s\n%s\n", peer, version)
+	fmt.Fprintf(m, "%s\n%s\n%s\n", kind, peer, version)
 	m.Write(body)
 	return "sha256=" + hex.EncodeToString(m.Sum(nil))
 }
 
 // Verify — подпись и версия сходятся, значения в разумных пределах.
 func (s Settings) Verify(secret, peer string) error {
-	h := sha256.Sum256(s.body())
-	if s.Version != hex.EncodeToString(h[:8]) || !hmac.Equal([]byte(s.Sig), []byte(settingsSig(secret, peer, s.Version, s.body()))) {
+	if !s.signed(secret, peer) {
 		return fmt.Errorf("подпись настроек не сошлась")
 	}
 	t := s.Thresholds

@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -152,6 +153,7 @@ type NFT struct {
 	// Forward — v0.8.4: отбрасывать забаненных и на пути к контейнерам.
 	// Порты Docker идут мимо input: бан адреса их не закрывал.
 	Forward bool
+	dropped int64  // v0.9: пакетов отброшено с последней пересборки таблицы
 	fwdErr  string // эту цепочку ядро не приняло; остальная таблица стоит
 	Run     Runner
 	List    func(table string) (string, error) // текст `nft list table`
@@ -219,6 +221,9 @@ func (n *NFT) Setup(allowed []netip.Prefix, bans Bans) error {
 // ForwardErr — почему баны не действуют на контейнеры ("" — действуют или
 // выключены в конфиге). Как и Setup, под замком зовущего.
 func (n *NFT) ForwardErr() string { return n.fwdErr }
+
+// Dropped — сколько пакетов отбросили правила: видно, что баны работают.
+func (n *NFT) Dropped() int64 { return n.dropped }
 
 func (n *NFT) setup(allowed []netip.Prefix, bans Bans, forward bool) error {
 	var a4, a6 []string
@@ -316,6 +321,7 @@ func (n *NFT) Missing(bans Bans) (string, error) {
 	chain := ""
 	have := map[string]bool{}
 	rules := map[string]bool{}
+	n.dropped = 0
 	for _, l := range strings.Split(out, "\n") {
 		l = strings.TrimSpace(l)
 		if f := strings.Fields(l); len(f) > 1 && f[0] == "chain" {
@@ -325,6 +331,10 @@ func (n *NFT) Missing(bans Bans) (string, error) {
 		if _, set, ok := strings.Cut(l, "saddr @"); ok {
 			if strings.HasSuffix(l, " drop") {
 				rules[chain+" "+strings.Fields(set)[0]] = true
+				if _, c, ok := strings.Cut(set, "counter packets "); ok {
+					k, _ := strconv.ParseInt(strings.Fields(c)[0], 10, 64)
+					n.dropped += k
+				}
 			}
 			continue
 		}

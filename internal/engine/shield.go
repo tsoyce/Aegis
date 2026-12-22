@@ -30,6 +30,7 @@ type shield struct {
 	at       time.Time // последнего восстановления
 	healed   time.Time // последней попытки из banIP
 	alerted  time.Time
+	dropped  int64
 	forward  string // v0.8.4: почему баны не действуют на контейнеры
 }
 
@@ -40,6 +41,7 @@ type ShieldInfo struct {
 	Restored   int    // сколько раз восстанавливали с запуска
 	Why        string
 	RestoredAt time.Time
+	Dropped    int64  // v0.9: отброшено пакетов с последней пересборки таблицы
 	Forward    string // v0.8.4: не пусто — баны не действуют на контейнеры, и почему
 }
 
@@ -50,7 +52,7 @@ func (e *Engine) Shield() ShieldInfo {
 	s := &e.shield
 	i := ShieldInfo{Checked: s.checked, Restored: s.restored, Why: s.why, RestoredAt: s.at}
 	if e.Enforcing() {
-		i.Err, i.Forward = s.err, s.forward
+		i.Err, i.Forward, i.Dropped = s.err, s.forward, s.dropped
 	}
 	return i
 }
@@ -150,6 +152,9 @@ func (e *Engine) checkFW() {
 		}
 	case why == "":
 		e.shield.err, e.shield.fails, e.shield.checked = "", 0, now
+		if d, ok := e.Banner.FW.(interface{ Dropped() int64 }); ok {
+			e.shield.dropped = d.Dropped()
+		}
 	}
 	bad := e.shield.err
 	e.mu.Unlock()

@@ -264,3 +264,21 @@ func TestGenuineBotScanPaths(t *testing.T) {
 		t.Fatal("перебор паролей простили")
 	}
 }
+
+// v0.9: поток одноразовых адресов не вытесняет нарушителя из памяти.
+func TestPruneKeepsOffender(t *testing.T) {
+	s := New()
+	s.MaxIPs = 100
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	bad := netip.MustParseAddr("203.0.113.1")
+	for i := 0; i < 3; i++ {
+		s.Observe(event.Event{Time: t0, Source: event.SourceSSH, Kind: event.SSHFail, IP: bad, User: "root"})
+	}
+	for i := 0; i < 1000; i++ {
+		s.Observe(event.Event{Time: t0.Add(time.Duration(i) * time.Second), Source: event.SourceWeb, Kind: event.WebHit,
+			IP: netip.AddrFrom4([4]byte{192, 0, byte(i >> 8), byte(i)}), Path: "/", Status: 200})
+	}
+	if s.Len() > 101 || s.Get(bad) == nil || !s.Get(bad).Has("ssh_root") {
+		t.Fatalf("адресов %d, нарушитель забыт: %v", s.Len(), s.Get(bad) == nil)
+	}
+}

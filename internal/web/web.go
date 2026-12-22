@@ -221,6 +221,7 @@ func (s *Server) Panel() http.Handler {
 	m.HandleFunc("GET /bots", s.auth(s.botsPage))
 	m.HandleFunc("POST /bots", s.auth(s.csrf(s.botsSave)))
 	m.HandleFunc("GET /health", s.auth(s.healthPage))
+	m.HandleFunc("POST /health", s.auth(s.csrf(s.healthCheck)))
 	m.HandleFunc("GET /learn", s.auth(s.learnPage))
 	m.HandleFunc("POST /learn", s.auth(s.csrf(s.learnAction)))
 	m.HandleFunc("GET /allow", s.auth(s.allowPage))
@@ -835,7 +836,8 @@ func (s *Server) healthPage(w http.ResponseWriter, r *http.Request) {
 			bad++
 		}
 	}
-	s.render(w, r, "health", map[string]any{"Title": "Здоровье", "Rows": rows, "Bad": bad})
+	s.render(w, r, "health", map[string]any{"Title": "Здоровье", "Rows": rows, "Bad": bad,
+		"Enforcing": s.E.Enforcing(), "Msg": r.URL.Query().Get("m"), "Err": r.URL.Query().Get("e")})
 }
 
 // healthRows — v0.6: проверки «Здоровья» отдельно от страницы: те же строки
@@ -923,7 +925,7 @@ func (s *Server) healthRows(now time.Time) []hrow {
 		mode, fwBad = "баны не действуют: "+sh.Err, true
 	} else if s.E.Enforcing() {
 		if !sh.Checked.IsZero() {
-			fwD += "; таблица сверена " + ago(sh.Checked)
+			fwD += "; таблица сверена " + ago(sh.Checked) + "; отброшено пакетов: " + num(int(sh.Dropped))
 		}
 		if sh.Restored > 0 {
 			fwD += fmt.Sprintf("; восстановлена %s (%s), всего раз с запуска: %d", ago(sh.RestoredAt), sh.Why, sh.Restored)
@@ -967,7 +969,11 @@ func (s *Server) healthRows(now time.Time) []hrow {
 		case !ok.IsZero():
 			v, bad = "последняя отправка принята "+ago(ok), now.Sub(ok) > 5*time.Minute
 		}
-		add("Мост", v, "данные сервера "+s.Sender.Name+" уходят на "+s.Sender.URL, bad)
+		d := "данные сервера " + s.Sender.Name + " уходят на " + s.Sender.URL
+		if !s.E.Notify.Enabled() {
+			d += ". Если основной сервер пропадёт, этот заметит, но сообщить не сможет: настройте здесь [telegram]"
+		}
+		add("Мост", v, d, bad)
 		if s.Sender.Follow {
 			sh := s.Sender.Shared()
 			v, bad := "ещё не приходили", up > 10*time.Minute
@@ -1737,4 +1743,22 @@ func engineHuman(d time.Duration) string {
 		return fmt.Sprintf("%d ч", d/time.Hour)
 	}
 	return fmt.Sprintf("%d мин", d/time.Minute)
+}
+
+// healthCheck — v0.9: сверить фаервол сейчас, не дожидаясь минуты.
+func (s *Server) healthCheck(w http.ResponseWriter, r *http.Request) {
+	was := s.E.Shield().Restored
+	s.E.CheckFirewall()
+	sh := s.E.Shield()
+	k, m := "m", fmt.Sprintf("Фаервол проверен: таблица и баны на месте, действующих банов: %d", s.E.ActiveBans())
+	switch {
+	case !s.E.Enforcing():
+		k, m = "e", "Защита отключена: таблицы блокировок сейчас нет"
+	case sh.Err != "":
+		k, m = "e", "Баны не действуют: "+sh.Err
+	case sh.Restored > was:
+		k, m = "e", "Таблица была повреждена ("+sh.Why+"), Aegis восстановил её вместе с банами"
+	}
+	s.E.Audit(s.session(r).Sub, "firewall_check", "", m)
+	http.Redirect(w, r, "/health?"+k+"="+urlq(m), http.StatusSeeOther)
 }
