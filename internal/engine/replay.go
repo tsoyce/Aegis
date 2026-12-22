@@ -36,6 +36,9 @@ type ReplayResult struct {
 	Proposals []Proposal
 	// WithProposals — тот же повтор, как если бы все предложения приняли.
 	WithProposals *learn.Metrics
+	// v0.9.1: советы по весам правил и замер последовательностей путей.
+	Weights WeightReport
+	Seq     SeqReport
 }
 
 // Replay прогоняет события с since по now. v0.7: с правилами сканеров из
@@ -83,6 +86,9 @@ func replay(cfg config.Config, st *store.Store, since, now time.Time) (ReplayRes
 	}
 	e.Learn.Keep = true
 	r := ReplayResult{From: since, To: now}
+	col := newCollector(e.Scorer)
+	e.onScore = col.observe
+	seq := newSeqProbe()
 	e.Learn.OnSiege = func(bool, int, float64, bool) { r.Sieges++ }
 	// Ручные снятия банов — метки «ошибка», расставим по времени.
 	type lift struct {
@@ -122,6 +128,9 @@ func replay(cfg config.Config, st *store.Store, since, now time.Time) (ReplayRes
 		}
 		r.Events++
 		ips[row.IP] = true
+		if event.Source(row.Source) == event.SourceWeb {
+			seq.see(ip, row.Path, row.TS)
+		}
 		e.Handle(event.Event{Time: row.TS, Source: event.Source(row.Source), Kind: event.Kind(row.Kind), IP: ip,
 			User: row.User, Site: row.Site, Verb: row.Verb, Path: row.Path, Status: row.Status, UA: row.UA})
 		if len(e.rows) >= 1000 {
@@ -144,6 +153,10 @@ func replay(cfg config.Config, st *store.Store, since, now time.Time) (ReplayRes
 	r.Top = e.Learn.Top(15)
 	r.Campaigns = e.Learn.Campaigns()
 	r.Proposals = e.Proposals()
+	out := outcomes(e.Learn.KeptL)
+	r.Weights = advise(col.shots, out, weightsOf(cfg.Score.Weights), cfg.Score.Thresholds.Ban)
+	r.Weights.Computed = now
+	r.Seq = seq.measure(out)
 	seen := map[string]bool{}
 	for _, l := range e.Learn.KeptL {
 		if seen[l.IP] {
@@ -198,5 +211,9 @@ func (r ReplayResult) Print(w io.Writer) {
 	if m2 := r.WithProposals; m2 != nil {
 		fmt.Fprintf(w, "Если принять все: подтверждённость %s (сейчас %s), ложные на своих %d\n", pct(m2.Precision), pct(m.Precision), m2.FalseSafe)
 	}
+	fmt.Fprintln(w)
+	r.Weights.Print(w)
+	fmt.Fprintln(w)
+	r.Seq.Print(w)
 	fmt.Fprintf(w, "\nПороги для «совета»: подтверждённость ≥95%%, ложных на своих 0, на стаже ≤0,5%%.\n")
 }
