@@ -11,6 +11,7 @@
 | Гео (`[geo] enabled = true`) | базы в `/var/lib/aegis/geo` | «Здоровье» → «Страна и сеть» | `enabled = false`, `systemctl restart aegis`; удалить каталог |
 | Опыт (`[learn] enabled = true`, v0.5) | таблицы `learn_*` в базе; ночной пересчёт в `sleep_at`. Счёт и баны не меняются (тень) | `aegis learn status`; карточка адреса — блок «Опыт» | `enabled = false`, `systemctl restart aegis`; таблицы можно оставить |
 | Баны для контейнеров (`[ban] forward`, v0.8.4, включено сразу) | в таблице `inet aegis` появляется цепочка `forward` | `aegis status` → `"containers": "ok"`; контейнеры и VPN открываются | `forward = false`, `systemctl restart aegis` |
+| Сообщения о падении (`aegis alert`, v0.9) | в юните `aegis.service` строки `ExecStopPost`, `WatchdogSec`, `NotifyAccess` | `systemctl show aegis -p WatchdogUSec` → `3min` | вернуть прежний юнит из копии, `systemctl daemon-reload`, `systemctl restart aegis` |
 | Забанили не того | — | карточка адреса в панели | `aegis unban IP`, `aegis allow IP` |
 
 ## Если панель не открывается (замок, v0.4)

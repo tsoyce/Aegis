@@ -25,3 +25,9 @@ document.addEventListener('keydown', (e) => {
     f.select();
   }
 });
+// v0.8.4: открытая вкладка и выбранный вид не прячутся за краем узкого экрана.
+document.querySelectorAll('.tabs [aria-current], .kinds [aria-current]').forEach((a) => {
+  const box = a.parentElement;
+  if (box.scrollWidth <= box.clientWidth) return;
+  box.scrollLeft = a.offsetLeft - (box.clientWidth - a.offsetWidth) / 2;
+});

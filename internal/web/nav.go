@@ -84,12 +84,30 @@ func (s *Server) allowPage(w http.ResponseWriter, r *http.Request) {
 	}
 	var rows []row
 	for _, x := range s.E.Allow.Entries() {
-		rows = append(rows, row{x.Prefix.String(), x.Note, string(x.Source), x.Source == allow.Panel})
+		note := x.Note
+		if note == defaultNote[x.Source] {
+			note = "" // подпись повторяла бы заголовок группы
+		}
+		rows = append(rows, row{x.Prefix.String(), note, string(x.Source), x.Source == allow.Panel})
+	}
+	// v0.8.4 (панель): записи по источникам — сначала то, что можно менять здесь.
+	var groups []allowGroup
+	for _, g := range allowGroups {
+		var gr []row
+		for _, x := range rows {
+			if x.Source == g.Source {
+				gr = append(gr, x)
+			}
+		}
+		if len(gr) > 0 {
+			groups = append(groups, allowGroup{Title: g.Title, Hint: g.Hint, Source: g.Source, Rows: gr, Fold: g.Source == string(allow.Builtin)})
+		}
 	}
 	ip := viewer(r)
 	own, why := s.E.Allow.Allowed(ip)
-	s.render(w, r, "allow", map[string]any{"Title": "Белый список", "Rows": rows, "Viewer": ip.String(),
-		"Own": own, "Why": why, "Msg": r.URL.Query().Get("m")})
+	q := r.URL.Query()
+	s.render(w, r, "allow", map[string]any{"Title": "Белый список", "Rows": rows, "Groups": groups, "Viewer": ip.String(),
+		"Own": own, "Why": why, "Msg": q.Get("m"), "Err": q.Get("e")})
 }
 
 func (s *Server) allowAdd(w http.ResponseWriter, r *http.Request) {
@@ -105,11 +123,12 @@ func (s *Server) allowAdd(w http.ResponseWriter, r *http.Request) {
 		}
 		err = s.E.AddAllow(v, note)
 	}
+	key := "m"
 	if err != nil {
-		msg = err.Error()
+		msg, key = err.Error(), "e" // v0.8.4: отказ — красным, а не баннером успеха
 	}
 	s.E.Audit(s.session(r).Sub, act, v, msg)
-	http.Redirect(w, r, "/allow?m="+urlq(msg), http.StatusSeeOther)
+	http.Redirect(w, r, "/allow?"+key+"="+urlq(msg), http.StatusSeeOther)
 }
 
 // allowRemove — v0.8.4. Последнюю запись, под которой пришёл сам нажавший,
@@ -169,4 +188,23 @@ func topBars(rows [][2]string, _ error) []barRow {
 		}
 	}
 	return out
+}
+
+// allowGroup — записи белого списка одного источника.
+type allowGroup struct {
+	Title, Hint, Source string
+	Rows                any
+	Fold                bool // свёрнута: встроенные сети нужны редко
+}
+
+var defaultNote = map[allow.Source]string{allow.Builtin: "встроено", allow.Config: "конфиг", allow.Server: "адрес сервера"}
+
+// allowGroups — порядок и подписи источников (allow.Source).
+var allowGroups = []struct{ Source, Title, Hint string }{
+	{string(allow.Panel), "Добавлены в панели", "Их можно убрать здесь же."},
+	{string(allow.Main), "С основного сервера", "Общий список: меняется в панели основного сервера."},
+	{string(allow.Config), "Из конфига", "Меняются в /etc/aegis/aegis.toml, раздел [allow]."},
+	{string(allow.Server), "Адреса этого сервера", "Aegis добавляет их сам, чтобы сервер не забанил себя."},
+	{string(allow.Fail2ban), "Из fail2ban", "Строка ignoreip в настройках fail2ban."},
+	{string(allow.Builtin), "Встроенные", "Локальные и служебные сети. Они есть всегда."},
 }

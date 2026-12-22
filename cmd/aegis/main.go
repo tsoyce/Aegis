@@ -130,6 +130,11 @@ func main() {
 		call("POST", "/api/allow", map[string]string{"ip": arg(), "note": *note})
 	case "disallow":
 		call("POST", "/api/allow/remove", map[string]string{"ip": arg()})
+	case "alert":
+		// Зовёт systemd (ExecStopPost); SERVICE_RESULT — чем кончил агент.
+		if err := engine.Alert(load(), os.Getenv("SERVICE_RESULT"), time.Now()); err != nil {
+			log.Fatal(err)
+		}
 	case "offenders":
 		call("GET", "/api/offenders", nil)
 	case "panic":
@@ -338,6 +343,7 @@ func run(cfg config.Config) {
 	// v0.6.1 «Мост»: второй сервер шлёт снимки, основная панель следит за связью.
 	if srv.Sender != nil {
 		log.Printf("мост: снимки сервера %s уходят на %s раз в %s", srv.Sender.Name, srv.Sender.URL, cfg.Bridge.Every.Duration)
+		srv.Sender.Say = e.Notify.Now
 		go srv.Sender.Run(ctx)
 	}
 	if srv.Bridge.Enabled() {
@@ -487,7 +493,8 @@ func install(cfgPath string) {
 	}
 	must(os.WriteFile(unitPath, deploy.Unit, 0o644), "юнит systemd")
 	must(sh("systemctl", "daemon-reload"), "systemctl daemon-reload")
-	must(sh("systemctl", "enable", "--now", "aegis"), "запуск")
+	must(sh("systemctl", "enable", "aegis"), "автозапуск")
+	must(sh("systemctl", "restart", "aegis"), "запуск") // и при обновлении поверх
 	fmt.Println("Готово. Проверка: aegis status; журнал: journalctl -u aegis -f")
 	fmt.Println("Панель: ssh -L 8790:127.0.0.1:8790 root@<сервер>, затем http://127.0.0.1:8790")
 	fmt.Println("Откат одной командой: aegis uninstall")

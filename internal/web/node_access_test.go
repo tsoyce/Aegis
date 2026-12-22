@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tsoyce/aegis/internal/ban"
 	"github.com/tsoyce/aegis/internal/config"
 	"github.com/tsoyce/aegis/internal/store"
 )
@@ -151,7 +152,7 @@ func TestAllowScreenRemove(t *testing.T) {
 		}
 		w := b.do("POST", "p", "/allow", f)
 		m, _ := url.Parse(w.Header().Get("Location"))
-		return m.Query().Get("m")
+		return m.Query().Get("m") + m.Query().Get("e") // ошибки с v0.8.4 идут в e
 	}
 	if m := post("cidr", "0.0.0.0/0"); !strings.Contains(m, "не шире") {
 		t.Fatalf("весь мир: %q", m)
@@ -203,3 +204,34 @@ func TestForgottenRuleLeavesPeer(t *testing.T) {
 		t.Fatalf("%+v", pe.RulePaths())
 	}
 }
+
+// v0.9: кнопка «Проверить фаервол» говорит правду.
+func TestHealthCheckButton(t *testing.T) {
+	s, e := setup(t)
+	h := s.Panel()
+	c := w0(t, h)
+	r := httptest.NewRequest("GET", "/", nil)
+	r.AddCookie(c)
+	b := &visitor{h: h, ip: "192.0.2.1", ck: map[string][]*http.Cookie{"p": {c}}}
+	press := func() string {
+		w := b.do("POST", "p", "/health", url.Values{"csrf": {s.csrfToken(r)}})
+		l, _ := url.QueryUnescape(w.Header().Get("Location"))
+		return l
+	}
+	if l := press(); !strings.Contains(l, "e=Защита отключена") {
+		t.Fatal(l)
+	}
+	e.Banner.FW = nopFW{}
+	e.SetMode("enforce")
+	if l := press(); !strings.Contains(l, "m=Фаервол проверен") {
+		t.Fatal(l)
+	}
+	e.Banner.FW = goneFW{}
+	if l := press(); !strings.Contains(l, "e=Баны не действуют") {
+		t.Fatal(l)
+	}
+}
+
+type goneFW struct{ brokenFW }
+
+func (goneFW) Missing(ban.Bans) (string, error) { return "таблицы нет", nil }

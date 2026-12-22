@@ -224,6 +224,35 @@ type Sender struct {
 	mu      sync.Mutex
 	lastOK  time.Time
 	lastErr string
+
+	// v0.9: Say — сообщить людям, что основная панель пропала. Если упал весь
+	// основной сервер, сказать об этом больше некому.
+	Say     func(string)
+	started time.Time
+	gone    bool
+}
+
+// watch — после каждой попытки: не пропала ли основная панель.
+func (s *Sender) watch(now time.Time) {
+	s.mu.Lock()
+	since := s.lastOK
+	if since.IsZero() {
+		since = s.started
+	}
+	msg := ""
+	switch bad := now.Sub(since) > Stale; {
+	case bad && !s.gone:
+		s.gone = true
+		msg = fmt.Sprintf("⚠ Основной сервер не принимает данные с %s (%s). Проверьте, жив ли он и Aegis на нём.",
+			since.Local().Format("02.01 15:04"), cut(s.lastErr, 200))
+	case !bad && s.gone:
+		s.gone = false
+		msg = "Основной сервер снова на связи."
+	}
+	s.mu.Unlock()
+	if msg != "" && s.Say != nil {
+		s.Say(msg)
+	}
 }
 
 // Push отправляет один снимок.
@@ -327,6 +356,9 @@ func (s *Sender) Run(ctx context.Context) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	failing := false
+	s.mu.Lock()
+	s.started = time.Now()
+	s.mu.Unlock()
 	for {
 		if err := s.Push(ctx); err != nil && ctx.Err() == nil {
 			if !failing {
@@ -336,6 +368,9 @@ func (s *Sender) Run(ctx context.Context) {
 		} else if failing {
 			log.Printf("мост: связь с основной панелью восстановлена")
 			failing = false
+		}
+		if ctx.Err() == nil {
+			s.watch(time.Now())
 		}
 		// Выполнили команду — итог уходит почти сразу, а не через минуту.
 		s.mu.Lock()

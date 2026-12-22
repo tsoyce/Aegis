@@ -301,6 +301,8 @@ func (e *Engine) Setup() error {
 // Run — главный цикл до отмены ctx.
 func (e *Engine) Run(ctx context.Context) {
 	e.Started = e.Now()
+	e.pulseStart(ctx)
+	watchdog := newWatchdog()
 	for i := 0; i < 4; i++ {
 		go e.verifier(ctx)
 	}
@@ -322,6 +324,7 @@ func (e *Engine) Run(ctx context.Context) {
 		case <-ctx.Done():
 			e.flush()
 			e.flushProfiles()
+			e.pulseStop()
 			return
 		case ev := <-e.In:
 			e.Handle(ev)
@@ -331,12 +334,14 @@ func (e *Engine) Run(ctx context.Context) {
 		case r := <-e.verified:
 			e.applyVerdict(r)
 		case <-flush.C:
+			watchdog.kick(time.Now())
 			e.flush()
 		case <-profiles.C:
 			e.flushProfiles()
 		case <-hourly.C:
 			e.housekeep()
 		case <-learnT.C:
+			e.pulseBeat()
 			// v0.5: ночной сон опыта — в своей горутине, движок не ждёт.
 			if e.Learn.Due(e.Now()) {
 				go func() {
@@ -540,10 +545,15 @@ func (e *Engine) decideLive(st *score.State, now time.Time, sc, live float64) {
 		parts = append(parts, fmt.Sprintf("опыт (+%.0f)", live))
 	}
 	reason := strings.Join(parts, "; ")
-	applied, err := e.banIP(ip, ttl, now)
-	if err != nil {
-		log.Printf("бан %s: %v", ip, err)
-		return
+	// v0.9: срок идёт от нарушения, а не от чтения лога. Дочитали старые
+	// записи — бан короче на прошедшее, а давно истёкший только в истории.
+	applied := false
+	if left := ttl - max(0, e.Now().Sub(now)); left > 0 {
+		var err error
+		if applied, err = e.banIP(ip, left, now.Add(ttl-left)); err != nil {
+			log.Printf("бан %s: %v", ip, err)
+			return
+		}
 	}
 	e.mu.Lock()
 	e.Scorer.Reset(ip)
