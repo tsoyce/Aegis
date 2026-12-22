@@ -72,6 +72,14 @@ type Config struct {
 		// v0.8.3: сети CDN. Адрес отсюда банится только за SSH, подсеть —
 		// никогда. Пустой список — без этой защиты.
 		CDN []string `toml:"cdn"`
+		// v0.8.4: баны закрывают и порты контейнеров (цепочка forward).
+		Forward bool `toml:"forward"`
+		// v0.8.4: столько неудачных входов по SSH с адреса за сутки — бан,
+		// как бы редко они ни шли. 0 — без этого правила.
+		SlowSSH int `toml:"slow_ssh"`
+		// v0.8.4: добавка к первой плохой причине за каждый прошлый бан (не
+		// больше трёх) и за атаку на другом сервере моста. 0 — без добавки.
+		Repeat float64 `toml:"repeat"`
 	} `toml:"ban"`
 
 	Store struct {
@@ -199,6 +207,7 @@ func Default() Config {
 	c.Ban.Steps = []Duration{{10 * time.Minute}, {time.Hour}, {24 * time.Hour}, {7 * 24 * time.Hour}}
 	c.Ban.Memory = Duration{30 * 24 * time.Hour}
 	c.Ban.Crowd = 3
+	c.Ban.Forward, c.Ban.SlowSSH, c.Ban.Repeat = true, 20, 10
 	c.Ban.CrowdWindow = Duration{24 * time.Hour}
 	c.Ban.CDN = ban.DefaultCDN
 	c.Store.Events = Duration{14 * 24 * time.Hour}
@@ -243,6 +252,12 @@ func (c Config) Validate() error {
 		if _, err := netip.ParsePrefix(s); err != nil {
 			return fmt.Errorf("ban.cdn: %q — не сеть", s)
 		}
+	}
+	if c.Ban.SlowSSH < 0 || (c.Ban.SlowSSH > 0 && c.Ban.SlowSSH < 5) {
+		return fmt.Errorf("ban.slow_ssh: 0 или не меньше 5, иначе забанит за опечатки")
+	}
+	if c.Ban.Repeat < 0 || c.Ban.Repeat > 20 {
+		return fmt.Errorf("ban.repeat: от 0 до 20")
 	}
 	t := c.Score.Thresholds
 	if !(t.Watch < t.Limit && t.Limit <= t.Ban && t.Ban <= 100) {

@@ -106,3 +106,43 @@ func TestBanNet(t *testing.T) {
 		t.Fatalf("скрипт: %q", r.scripts)
 	}
 }
+
+// v0.8.4: баны закрывают контейнеры; ядро без conntrack не оставляет без
+// защиты сам сервер.
+func TestForwardChain(t *testing.T) {
+	r := &rec{}
+	n := NewNFT()
+	n.Run = r.run
+	bans := Bans{IPs: map[netip.Addr]time.Duration{netip.MustParseAddr("192.0.2.1"): time.Hour}}
+	if err := n.Setup(nil, bans); err != nil || n.ForwardErr() != "" {
+		t.Fatal(err, n.ForwardErr())
+	}
+	for _, want := range []string{"hook forward priority -5; policy accept", "ct direction original ip saddr @ban4 counter drop", "ct direction original ip6 saddr @net6 counter drop"} {
+		if !strings.Contains(r.scripts[0], want) {
+			t.Errorf("нет %q:\n%s", want, r.scripts[0])
+		}
+	}
+	if f := r.scripts[0][strings.Index(r.scripts[0], "chain forward"):]; strings.Index(f, "@allow4 return") > strings.Index(f, "drop") || !strings.Contains(f, "@allow4 return") {
+		t.Error("белый список в forward не первый")
+	}
+	old := true
+	var last string
+	n.Run = func(s string) error {
+		if old && strings.Contains(s, "ct direction") {
+			return errors.New("ct не поддерживается")
+		}
+		last = s
+		return nil
+	}
+	if err := n.Setup(nil, bans); err != nil || !strings.Contains(n.ForwardErr(), "ct не") || !strings.Contains(last, "192.0.2.1 timeout") {
+		t.Fatalf("%v %q\n%s", err, n.ForwardErr(), last)
+	}
+	n.List = func(string) (string, error) { return strings.Replace(last, "timeout 3600s", "timeout 1h", 1), nil }
+	if why, _ := n.Missing(bans); strings.Contains(why, "forward") {
+		t.Fatalf("сверка требует цепочку, которой ядро не умеет: %q", why)
+	}
+	old = false
+	if n.Setup(nil, bans); n.ForwardErr() != "" {
+		t.Fatal("ошибка не снялась")
+	}
+}

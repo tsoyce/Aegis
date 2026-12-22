@@ -69,7 +69,7 @@ type Server struct {
 }
 
 func New(e *engine.Engine) (*Server, error) {
-	s := &Server{E: e, S: e.Store, t: map[string]*template.Template{}, revoked: map[string]time.Time{},
+	s := &Server{E: e, S: e.Store, t: map[string]*template.Template{}, revoked: loadRevoked(e.Cfg.DataDir),
 		SSO: sso.New(e.Cfg.SSO.Issuer, e.Cfg.DataDir)}
 	var peers []bridge.Peer
 	for _, p := range e.Cfg.Bridge.Peers {
@@ -249,6 +249,15 @@ func (s *Server) Control() http.Handler {
 	m.HandleFunc("POST /api/ban", s.apiBan)
 	m.HandleFunc("POST /api/unban", s.apiUnban)
 	m.HandleFunc("POST /api/allow", s.apiAllow)
+	m.HandleFunc("POST /api/allow/remove", s.apiAllowDel)
+	m.HandleFunc("GET /api/offenders", func(w http.ResponseWriter, r *http.Request) {
+		xs, err := s.E.Offenders(50)
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, xs)
+	})
 	m.HandleFunc("POST /api/resume", s.apiResume)
 	m.HandleFunc("POST /api/mode", s.apiMode)
 	m.HandleFunc("GET /api/panel", s.apiPanel)
@@ -345,11 +354,8 @@ func (s *Server) session(r *http.Request) session {
 		return session{}
 	}
 	ss := session{Sub: string(sub), Issued: time.Unix(iat, 0), Raw: c.Value}
-	s.mu.Lock()
-	rv, ok := s.revoked[ss.Sub]
-	s.mu.Unlock()
-	if ok && !ss.Issued.After(rv) {
-		return session{} // провайдер прислал выход
+	if s.isRevoked(ss.Sub, ss.Issued) || s.isRevoked("sid:"+sid(ss.Raw), ss.Issued) {
+		return session{} // провайдер прислал выход или нажали «Выйти»
 	}
 	if ss.Sub == "password" && s.E.Cfg.Panel.Password == "" {
 		return session{}
@@ -438,6 +444,11 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	ss := s.session(r)
+	if ss.Sub != "" {
+		// v0.8.4: выход гасит саму сессию, а не только куку в браузере, и
+		// вместе с ней — входы в панели вторых серверов, открытые из неё.
+		s.revoke("sid:" + sid(ss.Raw))
+	}
 	http.SetCookie(w, &http.Cookie{Name: "aegis", Value: "", Path: "/", MaxAge: -1})
 	if ss.Sub != "" && ss.Sub != "password" {
 		if u := s.SSO.LogoutURL(r.Context()); u != "" {
@@ -531,9 +542,7 @@ func (s *Server) ssoBackchannel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "нет события выхода", http.StatusBadRequest)
 		return
 	}
-	s.mu.Lock()
-	s.revoked[cl.Sub] = time.Now()
-	s.mu.Unlock()
+	s.revoke(cl.Sub)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 }
@@ -929,6 +938,9 @@ func (s *Server) healthRows(now time.Time) []hrow {
 		}
 	}
 	add("Фаервол", mode, fwD, fwBad)
+	if sh := s.E.Shield(); sh.Forward != "" {
+		add("Контейнеры", "баны на них не действуют", "ядро не приняло цепочку forward: "+sh.Forward, true)
+	}
 	if n := s.E.Spared(); n > 0 {
 		add("Адреса CDN", fmt.Sprintf("набрали на бан за сутки: %d, не забанены", n), "за таким адресом все, кто пришёл через CDN; чтобы видеть настоящих нарушителей, настройте в nginx real_ip", true)
 	}
@@ -1309,8 +1321,14 @@ func (s *Server) apiStatus(w http.ResponseWriter, r *http.Request) {
 	} else if !s.E.Enforcing() {
 		fw = "off"
 	}
+	cont := fw // v0.8.4: действуют ли баны на контейнеры
+	if sh := s.E.Shield(); fw == "ok" && !s.E.Cfg.Ban.Forward {
+		cont = "off"
+	} else if fw == "ok" && sh.Forward != "" {
+		cont = sh.Forward
+	}
 	writeJSON(w, 200, map[string]any{
-		"firewall": fw, "unparsed_1h": s.E.Lines().Bad,
+		"firewall": fw, "containers": cont, "unparsed_1h": s.E.Lines().Bad,
 		"version": Version, "mode": mode, "enforcing": s.E.Enforcing(), "started": s.E.Started,
 		"events": s.E.Events.Load(), "tracked_ips": s.E.Tracked(), "active_bans": s.E.ActiveBans(),
 		"ssh_fail_24h": fails, "ssh_fail_ips_24h": ips, "allow": prefixes(s.E.Allow.Prefixes()),
@@ -1390,6 +1408,20 @@ func (s *Server) apiAllow(w http.ResponseWriter, r *http.Request) {
 	}
 	s.E.Audit("cli", "allow", q.IP, q.Note)
 	writeJSON(w, 200, map[string]any{"allowed": q.IP})
+}
+
+func (s *Server) apiAllowDel(w http.ResponseWriter, r *http.Request) {
+	var q ipReq
+	err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<16)).Decode(&q)
+	if err == nil {
+		err = s.E.RemoveAllow(q.IP)
+	}
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	s.E.Audit("cli", "allow_del", q.IP, "")
+	writeJSON(w, 200, map[string]any{"removed": q.IP})
 }
 
 func (s *Server) apiResume(w http.ResponseWriter, r *http.Request) {

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/tsoyce/aegis/internal/allow"
 	"github.com/tsoyce/aegis/internal/config"
 	"github.com/tsoyce/aegis/internal/event"
 	"github.com/tsoyce/aegis/internal/learn"
@@ -77,7 +78,7 @@ func replay(cfg config.Config, st *store.Store, since, now time.Time) (ReplayRes
 	}
 	if extra, err := st.Allows(); err == nil {
 		for _, a := range extra {
-			e.Allow.Add(a[0], a[1])
+			e.Allow.Add(a[0], a[1], allow.Panel)
 		}
 	}
 	e.Learn.Keep = true

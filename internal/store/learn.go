@@ -416,3 +416,10 @@ func (s *Store) EachEvent(since time.Time, f func(Row) error) error {
 	}
 	return rows.Err()
 }
+
+// DropAllowLabels — v0.8.4: адрес убран из белого списка, метка «свой»,
+// поставленная при добавлении, больше не верна.
+func (s *Store) DropAllowLabels(ip string) error {
+	_, err := s.DB.Exec(`DELETE FROM learn_labels WHERE ip=? AND source='allow'`, ip)
+	return err
+}

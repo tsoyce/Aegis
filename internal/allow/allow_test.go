@@ -30,14 +30,14 @@ func TestSetGroup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.SetGroup("основной сервер", []string{"203.0.113.0/24", "192.0.2.5"}); err != nil {
+	if err := l.SetGroup(Main, "основной сервер", []string{"203.0.113.0/24", "192.0.2.5"}); err != nil {
 		t.Fatal(err)
 	}
 	a := netip.MustParseAddr("203.0.113.9")
 	if ok, why := l.Allowed(a); !ok || why != "основной сервер" {
 		t.Fatalf("группа не добавлена: %v %q", ok, why)
 	}
-	if err := l.SetGroup("основной сервер", []string{"192.0.2.5"}); err != nil {
+	if err := l.SetGroup(Main, "основной сервер", []string{"192.0.2.5"}); err != nil {
 		t.Fatal(err)
 	}
 	if ok, _ := l.Allowed(a); ok {
@@ -46,7 +46,7 @@ func TestSetGroup(t *testing.T) {
 	if ok, _ := l.Allowed(netip.MustParseAddr("198.51.100.7")); !ok {
 		t.Fatal("своя запись пропала")
 	}
-	if err := l.SetGroup("основной сервер", []string{"мусор"}); err == nil {
+	if err := l.SetGroup(Main, "основной сервер", []string{"мусор"}); err == nil {
 		t.Fatal("мусор принят")
 	}
 	if ok, _ := l.Allowed(netip.MustParseAddr("192.0.2.5")); !ok {

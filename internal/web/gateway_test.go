@@ -137,7 +137,7 @@ func TestGatewayFlow(t *testing.T) {
 		t.Fatalf("билет: %d %s", w.Code, w.Header().Get("Location"))
 	}
 	// Чужой номер и испорченный билет не принимаются.
-	if w := get("aegis-2.example", "/_aegis/enter?t="+url.QueryEscape(main.ticket(3, "password", time.Now().Add(time.Minute).Unix()))); w.Code != 403 {
+	if w := get("aegis-2.example", "/_aegis/enter?t="+url.QueryEscape(pass{User: "password"}.sealed(main, "t", 3, time.Now().Add(time.Minute).Unix()))); w.Code != 403 {
 		t.Fatalf("билет другого сервера: %d", w.Code)
 	}
 	if w := get("aegis-2.example", "/_aegis/enter?t=1.2.3.4"); w.Code != 403 {

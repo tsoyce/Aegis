@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -126,6 +127,7 @@ func (s *Server) trusted(r *http.Request) trustInfo {
 		dev = devHash(c.Value)
 	}
 	now := time.Now()
+	nodeDev, _ := s.nodeTrust(r)
 	for _, tr := range trusts {
 		switch tr.Kind {
 		case "net":
@@ -134,7 +136,7 @@ func (s *Server) trusted(r *http.Request) trustInfo {
 			}
 		case "device":
 			fresh := now.Sub(maxTime(tr.At, tr.LastUsed)) < deviceStale
-			if dev != "" && tr.Value == dev && fresh {
+			if (dev != "" && tr.Value == dev || nodeDev != 0 && tr.ID == nodeDev) && fresh {
 				t.Device = tr.ID
 				if !t.OK {
 					t.OK, t.Why = true, "запомненное устройство"+noteOf(tr.Note)
@@ -175,6 +177,12 @@ func (s *Server) gate(h http.Handler) http.Handler {
 		}
 		if !t.OK {
 			if s.OpenUntil().IsZero() {
+				// v0.8.4: на адресе второго сервера устройство узнать нечем —
+				// пусть его узнает основная панель. Чужому она ответит тем же 403.
+				if n, ok := s.nodeFor(r); ok && r.Method == http.MethodGet && p != "/_aegis/enter" {
+					http.Redirect(w, r, s.nodeEnterURL(n)+"?back="+url.QueryEscape(safeBack(r.URL.RequestURI())), http.StatusSeeOther)
+					return
+				}
 				s.lockedPage(w, r, t)
 				return
 			}

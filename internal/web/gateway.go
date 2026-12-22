@@ -148,37 +148,67 @@ func (s *Server) withNodes(main http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) ticket(num int, user string, exp int64) string {
-	body := fmt.Sprintf("%d.%d.%s", num, exp, base64.RawURLEncoding.EncodeToString([]byte(user)))
-	return body + "." + s.sign("t|"+body)
+// pass — кого и как основная панель пустила на адрес второго сервера.
+type pass struct {
+	User string
+	// v0.8.4: запомненное устройство, с которого вошли в основную (0 — вошли
+	// с доверенного адреса). Его кука на адрес второго сервера не летит, и
+	// без этой пометки вход закрывал второй сервер от владельца.
+	Dev int64
+	SID string // след сессии основной панели: выход из неё гасит и этот вход
 }
 
-// readSigned — «число.срок.пользователь.подпись» с меткой kind.
-func (s *Server) readSigned(kind, v string, num int) (string, bool) {
+func (p pass) sealed(s *Server, kind string, num int, exp int64) string {
+	body := fmt.Sprintf("%d.%d.%s", num, exp, base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf("%d\n%s\n%s", p.Dev, p.SID, p.User))))
+	return body + "." + s.sign(kind+"|"+body)
+}
+
+// readPass — «номер.срок.кто.подпись» с меткой kind; life — на сколько такие
+// выдаются: из срока получается, когда выдан.
+func (s *Server) readPass(kind, v string, num int, life time.Duration) (pass, bool) {
 	parts := strings.Split(v, ".")
 	if len(parts) != 4 {
-		return "", false
+		return pass{}, false
 	}
 	body := strings.Join(parts[:3], ".")
 	if !hmac.Equal([]byte(parts[3]), []byte(s.sign(kind+"|"+body))) {
-		return "", false
+		return pass{}, false
 	}
 	if n, _ := strconv.Atoi(parts[0]); n != num {
-		return "", false
+		return pass{}, false
 	}
 	exp, _ := strconv.ParseInt(parts[1], 10, 64)
-	user, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil || time.Now().Unix() > exp || len(user) == 0 {
-		return "", false
+	raw, err := base64.RawURLEncoding.DecodeString(parts[2])
+	f := strings.SplitN(string(raw), "\n", 3)
+	if err != nil || time.Now().Unix() > exp || len(f) != 3 || f[2] == "" {
+		return pass{}, false
 	}
-	// Выход у провайдера гасит и вход во вторые серверы.
-	s.mu.Lock()
-	rv, revoked := s.revoked[string(user)]
-	s.mu.Unlock()
-	if revoked && time.Unix(exp, 0).Add(-nodeSession).Before(rv) {
-		return "", false
+	p := pass{SID: f[1], User: f[2]}
+	p.Dev, _ = strconv.ParseInt(f[0], 10, 64)
+	// Выход у провайдера и кнопка «Выйти» гасят и вход во вторые серверы.
+	issued := time.Unix(exp, 0).Add(-life)
+	if s.isRevoked(p.User, issued) || (p.SID != "" && s.isRevoked("sid:"+p.SID, issued)) {
+		return pass{}, false
 	}
-	return string(user), true
+	return p, true
+}
+
+// nodeTrust — v0.8.4: на адрес второго сервера пришли с билетом или кукой,
+// выданными запомненному устройству, и его с тех пор не забыли.
+func (s *Server) nodeTrust(r *http.Request) (int64, bool) {
+	p, ok := s.nodeFor(r)
+	if !ok {
+		return 0, false
+	}
+	var ps pass
+	if r.URL.Path == "/_aegis/enter" {
+		ps, ok = s.readPass("t", r.URL.Query().Get("t"), p.Number, ticketTTL)
+	} else if c, err := r.Cookie(nodeCookie); err == nil {
+		ps, ok = s.readPass("n", c.Value, p.Number, nodeSession)
+	} else {
+		return 0, false
+	}
+	return ps.Dev, ok && ps.Dev != 0
 }
 
 // nodeEnter — GET /node/{num}/enter на основной панели: ты здесь вошёл,
@@ -188,7 +218,8 @@ func (s *Server) nodeEnter(w http.ResponseWriter, r *http.Request) {
 	for _, p := range s.E.Cfg.Bridge.Peers {
 		if p.Number == num && s.nodeHost(p) != "" {
 			back := safeBack(r.URL.Query().Get("back"))
-			t := s.ticket(num, s.session(r).Sub, time.Now().Add(ticketTTL).Unix())
+			ss := s.session(r)
+			t := pass{User: ss.Sub, Dev: s.trusted(r).Device, SID: sid(ss.Raw)}.sealed(s, "t", num, time.Now().Add(ticketTTL).Unix())
 			http.Redirect(w, r, "https://"+s.nodeHost(p)+"/_aegis/enter?t="+url.QueryEscape(t)+"&back="+url.QueryEscape(back), http.StatusSeeOther)
 			return
 		}
@@ -203,21 +234,24 @@ func safeBack(v string) string {
 	return v
 }
 
+func (s *Server) nodeEnterURL(p config.BridgePeer) string {
+	return strings.TrimRight(s.E.Cfg.Bridge.PanelURL, "/") + "/node/" + strconv.Itoa(p.Number) + "/enter"
+}
+
 // node — всё, что приходит на адрес второго сервера.
 func (s *Server) node(w http.ResponseWriter, r *http.Request, p config.BridgePeer) {
-	enter := strings.TrimRight(s.E.Cfg.Bridge.PanelURL, "/") + "/node/" + strconv.Itoa(p.Number) + "/enter"
+	enter := s.nodeEnterURL(p)
 	switch {
 	case r.URL.Path == "/_aegis/enter":
-		user, ok := s.readSigned("t", r.URL.Query().Get("t"), p.Number)
+		ps, ok := s.readPass("t", r.URL.Query().Get("t"), p.Number, ticketTTL)
 		if !ok {
 			http.Error(w, "Билет входа недействителен или просрочен: откройте панель сервера заново из основной.", http.StatusForbidden)
 			return
 		}
 		exp := time.Now().Add(nodeSession).Unix()
-		body := fmt.Sprintf("%d.%d.%s", p.Number, exp, base64.RawURLEncoding.EncodeToString([]byte(user)))
-		http.SetCookie(w, &http.Cookie{Name: nodeCookie, Value: body + "." + s.sign("n|"+body), Path: "/", HttpOnly: true,
+		http.SetCookie(w, &http.Cookie{Name: nodeCookie, Value: ps.sealed(s, "n", p.Number, exp), Path: "/", HttpOnly: true,
 			Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: int(nodeSession / time.Second)})
-		s.E.Audit(user, "node_enter", p.Name, "вход в панель сервера через основную, адрес "+viewer(r).String())
+		s.E.Audit(ps.User, "node_enter", p.Name, "вход в панель сервера через основную, адрес "+viewer(r).String())
 		http.Redirect(w, r, safeBack(r.URL.Query().Get("back")), http.StatusSeeOther)
 		return
 	case strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/sso/") || r.URL.Path == "/login":
@@ -238,7 +272,9 @@ func (s *Server) node(w http.ResponseWriter, r *http.Request, p config.BridgePee
 		c, err := r.Cookie(nodeCookie)
 		ok := false
 		if err == nil {
-			user, ok = s.readSigned("n", c.Value, p.Number)
+			var ps pass
+			ps, ok = s.readPass("n", c.Value, p.Number, nodeSession)
+			user = ps.User
 		}
 		if !ok {
 			if r.Method != http.MethodGet {

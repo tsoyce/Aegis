@@ -114,3 +114,13 @@ func ago(d time.Duration) string {
 	}
 	return fmt.Sprintf("%d сут", int(d.Hours()/24))
 }
+
+// SightedOn — v0.8.4: на каком сервере моста адрес недавно поймали на атаке.
+func (l *Learner) SightedOn(ip netip.Addr, now time.Time) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if s, ok := l.sighted[ip]; ok && now.Sub(s.At) <= sightedFor && !s.At.After(now.Add(5*time.Minute)) {
+		return s.Server
+	}
+	return ""
+}

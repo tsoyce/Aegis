@@ -537,6 +537,31 @@ func (l *Learner) Label(ip netip.Addr, bad bool, w float64, source string, now t
 	l.mu.Unlock()
 }
 
+// Unallow — v0.8.4: адрес убрали из белого списка: забыть метку «свой»,
+// поставленную при добавлении.
+func (l *Learner) Unallow(ip netip.Addr) error {
+	l.mu.Lock()
+	if l.safe[ip] == "allow" {
+		delete(l.safe, ip)
+	}
+	delete(l.labeled, ip.String()+"|allow")
+	drop := func(xs []store.LearnLabel) []store.LearnLabel {
+		out := xs[:0:0]
+		for _, x := range xs {
+			if x.IP != ip.String() || x.Source != "allow" {
+				out = append(out, x)
+			}
+		}
+		return out
+	}
+	l.pend, l.outL = drop(l.pend), drop(l.outL)
+	l.mu.Unlock()
+	if l.Store == nil {
+		return nil
+	}
+	return l.Store.DropAllowLabels(ip.String())
+}
+
 // Banned — бан правилами. share — доля опыта в счёте на момент бана:
 // больше трети — метки нет (опыт не учится на своих решениях).
 func (l *Learner) Banned(ip netip.Addr, share float64, now time.Time) {
