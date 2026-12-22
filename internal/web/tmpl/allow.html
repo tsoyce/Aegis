@@ -1,6 +1,7 @@
 {{define "content"}}
 <header class="ph"><div><h1>Белый список</h1><p class="sub">Эти адреса и сети Aegis не банит никогда. Они же считаются доверенными местами для панели.</p></div></header>
 {{with .Msg}}<p class="banner ok">{{template "i" "check"}}<span>{{.}}</span></p>{{end}}
+{{with .Err}}<p class="banner bad" role="alert">{{template "i" "alert"}}<span>{{.}}</span></p>{{end}}
 <div class="card">
   <div class="ch"><h2>Ваш адрес</h2><span class="chip {{if .Own}}c-ok{{else}}c-warn{{end}}">{{if .Own}}в списке{{else}}не в списке{{end}}</span></div>
   <p><span class="ip">{{.Viewer}}</span> <span class="mute">{{if .Own}}— {{.Why}}{{else}}— добавьте его, прежде чем включать защиту{{end}}</span></p>
@@ -14,9 +15,11 @@
     <button class="btn">Добавить</button>
   </form>
 </div>
-<div class="card">
-  <div class="ch"><h2>В списке</h2><span class="chip">{{len .Rows}}</span></div>
-  <div class="list">{{range .Rows}}<div class="li"><span class="ip">{{.CIDR}}</span><span class="mute small grow">{{.Note}}</span>{{if .Can}}<form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="do" value="remove"><input type="hidden" name="cidr" value="{{.CIDR}}"><button class="btn sm" aria-label="Убрать {{.CIDR}}">Убрать</button></form>{{end}}</div>{{else}}<p class="empty">Пусто.</p>{{end}}</div>
-  <p class="note" style="margin-top:12px">Кнопка «Убрать» есть у записей, добавленных из панели или командой. Записи с подписью «конфиг» меняются в <code>/etc/aegis/aegis.toml</code>, общие — на основном сервере.</p>
+{{range .Groups}}<div class="card">
+  {{if .Fold}}<details class="day"><summary>{{.Title}}<span class="mute small">{{len .Rows}}</span></summary>{{else}}<div class="ch"><h2>{{.Title}}</h2><span class="chip">{{len .Rows}}</span></div>{{end}}
+  <p class="note">{{.Hint}}</p>
+  <div class="list">{{range .Rows}}<div class="li"><span class="ip">{{.CIDR}}</span><span class="mute small grow">{{.Note}}</span>{{if .Can}}<form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="do" value="remove"><input type="hidden" name="cidr" value="{{.CIDR}}"><button class="btn sm" aria-label="Убрать {{.CIDR}}">Убрать</button></form>{{end}}</div>{{end}}</div>
+  {{if .Fold}}</details>{{end}}
 </div>
+{{else}}<div class="card"><p class="empty">Список пуст.</p></div>{{end}}
 {{end}}

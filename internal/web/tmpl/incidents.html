@@ -1,6 +1,7 @@
 {{define "content"}}
 <header class="ph"><div><h1>Инциденты</h1><p class="sub">Баны за неделю, склеенные в кампании: одна атака — одна строка. Пауза дольше часа начинает новую.</p></div></header>
-<div class="card list wide-t">{{template "inc" .Incidents}}</div>
+<div class="card list wide-t">{{range .Days}}<details class="day"{{if .Open}} open{{end}}><summary>{{.Title}}<span class="mute small">{{len .Inc}} {{plural (len .Inc) "атака" "атаки" "атак"}} · {{.Bans}} {{plural .Bans "адрес" "адреса" "адресов"}}</span></summary>{{range .Inc}}<a class="inc" href="{{.Href}}"><span class="t">{{hm .To}}</span><span><b>{{.Title}}</b><span class="mute small">{{.Summary}}</span></span><span class="chip {{.OutClass}}">{{.OutText}}</span></a>{{end}}</details>
+{{else}}<p class="empty">Банов за неделю не было.</p>{{end}}</div>
 {{end}}
 {{define "inc"}}{{range .}}<a class="inc" href="{{.Href}}"><span class="t">{{date .To}}</span><span><b>{{.Title}}</b><span class="mute small">{{.Summary}}</span></span><span class="chip {{.OutClass}}">{{.OutText}}</span></a>
 {{else}}<p class="empty">Банов за неделю не было.</p>{{end}}{{end}}

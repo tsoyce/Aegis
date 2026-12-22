@@ -104,12 +104,48 @@ func (i incident) Summary() string {
 	return strings.Join(parts, " · ")
 }
 
-// Href — куда ведёт строка: один адрес — его карточка, иначе баны.
+// Href — куда ведёт строка: один адрес — его карточка, иначе история банов
+// того же вида (v0.8.4; раньше — весь список банов).
 func (i incident) Href() string {
 	if i.N() == 1 && !strings.Contains(i.IPs[0], "/") {
 		return "/ip/" + i.IPs[0]
 	}
-	return "/bans"
+	return "/bans?kind=" + i.Key + "&view=past"
+}
+
+// incDay — v0.8.4: инциденты одного дня; открыт только самый свежий день,
+// чтобы неделя на телефоне не растягивалась на десяток экранов.
+type incDay struct {
+	Title string
+	Inc   []incident
+	Open  bool
+	Bans  int
+}
+
+var weekdays = [...]string{"вс", "пн", "вт", "ср", "чт", "пт", "сб"}
+
+func incidentDays(inc []incident, now time.Time) []incDay {
+	var out []incDay
+	key := ""
+	for _, i := range inc {
+		t := i.To.Local()
+		k := t.Format("2006-01-02")
+		if k != key {
+			key = k
+			title := weekdays[t.Weekday()] + ", " + t.Format("02.01")
+			switch k {
+			case now.Local().Format("2006-01-02"):
+				title = "Сегодня"
+			case now.Local().AddDate(0, 0, -1).Format("2006-01-02"):
+				title = "Вчера"
+			}
+			out = append(out, incDay{Title: title, Open: len(out) == 0})
+		}
+		d := &out[len(out)-1]
+		d.Inc = append(d.Inc, i)
+		d.Bans += i.N()
+	}
+	return out
 }
 
 // incidents — баны с since, склеенные в кампании, новые сверху.

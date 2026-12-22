@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -160,6 +161,7 @@ func New(e *engine.Engine) (*Server, error) {
 			return int((total - free) * 100 / total)
 		},
 		"inc":     func(i int) int { return i + 1 },
+		"plural":  plural,
 		"loadpct": func(v float64) int { return min(100, int(v*100)) }, // v0.6.3: доля одного ядра
 		"load":    func(v float64) string { return strconv.FormatFloat(v, 'f', 2, 64) },
 		// v0.3: код страны в ленте (пусто без баз гео).
@@ -214,6 +216,7 @@ func (s *Server) Panel() http.Handler {
 	m.HandleFunc("POST /ip/{ip}", s.auth(s.csrf(s.ipAction)))
 	m.HandleFunc("GET /bans", s.auth(s.bans))
 	m.HandleFunc("POST /bans/lift", s.auth(s.csrf(s.liftBan)))
+	m.HandleFunc("POST /bans/extend", s.auth(s.csrf(s.extendBan)))
 	m.HandleFunc("GET /ssh", s.auth(s.ssh))
 	m.HandleFunc("GET /bots", s.auth(s.botsPage))
 	m.HandleFunc("POST /bots", s.auth(s.csrf(s.botsSave)))
@@ -586,12 +589,8 @@ type tile struct {
 func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	day := now.Add(-24 * time.Hour)
-	fails, failIPs := s.S.Count("ssh", "ssh_fail", day)
-	inv, _ := s.S.Count("ssh", "ssh_invalid_user", day)
-	web := sum(s.S.Hourly("web", "web_hit", now, 24))
-	aiN, aiBots := s.S.CountBot("ai", day)
-	var hum, humanIPs int
-	s.S.DB.QueryRow(`SELECT count(*), count(DISTINCT ip) FROM events WHERE source='web' AND bot_kind='' AND ts>=?`, day.UnixMilli()).Scan(&hum, &humanIPs)
+	st := s.sumStats(now)
+	fails, failIPs, inv, web, aiN, aiBots, hum, humanIPs := st.Fails, st.FailIPs, st.Inv, st.Web, st.AiN, st.AiBots, st.Hum, st.HumanIPs
 	active, _ := s.S.Bans(now, true, 100000)
 	lastHour := 0
 	for _, b := range active {
@@ -606,7 +605,7 @@ func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 		more, inc = len(inc)-6, inc[:6]
 	}
 	logins, _ := s.S.NewLogins(day)
-	hourly := s.S.Hourly("ssh", "ssh_fail", now, 24)
+	hourly := st.Hourly
 	maxH := 0
 	for _, v := range hourly {
 		if v > maxH {
@@ -625,14 +624,11 @@ func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 			sensOK++
 		}
 	}
-	topBots, _ := topBotsDay(s.S, day)
-	if len(topBots) > 4 {
-		topBots = topBots[:4]
-	}
+	topBots := st.TopBots
 	s.render(w, r, "summary", map[string]any{
 		"Msg": r.URL.Query().Get("m"), "Enforcing": s.E.Enforcing(), "Own": ownViewer(s, r),
 		"AllowN": len(s.E.Allow.Prefixes()), "Steps": s.E.Policy.Steps,
-		"TopSSH": topBars(s.S.Top("ip", "source='ssh' AND kind='ssh_fail'", day, 5)), "BotBars": topBars(topBots, nil),
+		"TopSSH": st.TopSSH, "BotBars": topBars(topBots, nil),
 		"Title": "Обзор", "Peers": s.peerCards(), "SelfName": s.E.Cfg.BridgeName(), "SelfTitle": s.serverTitle(s.E.Cfg.BridgeName()), "Fails": fails, "FailIPs": failIPs, "Invalid": inv,
 		"InBan": len(active), "LastHour": lastHour, "BanLabel": banLabel, "NewLogins": len(logins),
 		"Hourly": hourly, "MaxH": maxH, "Peak": peakHour(hourly, now),
@@ -647,7 +643,7 @@ func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 func (s *Server) incidentsPage(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	bans, _ := s.S.Bans(now, false, 50000)
-	s.render(w, r, "incidents", map[string]any{"Title": "Инциденты", "Incidents": incidents(bans, now.Add(-7*24*time.Hour))})
+	s.render(w, r, "incidents", map[string]any{"Title": "Инциденты", "Days": incidentDays(incidents(bans, now.Add(-7*24*time.Hour)), now)})
 }
 
 // peakHour — «пик в 04:00» для подписи графика; пусто, если всё по нулям.
@@ -790,21 +786,21 @@ func (s *Server) ipAction(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/ip/"+ip.String()+"?m="+urlq(msg), http.StatusSeeOther)
 }
 
-func (s *Server) bans(w http.ResponseWriter, r *http.Request) {
-	now := time.Now()
-	active, _ := s.S.Bans(now, true, 500)
-	recent, _ := s.S.Bans(now, false, 100)
-	s.render(w, r, "bans", map[string]any{"Title": "Баны", "Active": active, "Recent": recent, "Msg": r.URL.Query().Get("m")})
-}
-
 func (s *Server) liftBan(w http.ResponseWriter, r *http.Request) {
 	t := r.FormValue("target")
-	msg := t + ": бан снят"
+	msg, key := t+": бан снят", "m"
 	if err := s.E.Lift(t); err != nil {
-		msg = err.Error()
+		msg, key = err.Error(), "e"
 	}
 	s.E.Audit(s.session(r).Sub, "unban", t, msg)
-	http.Redirect(w, r, "/bans?m="+urlq(msg), http.StatusSeeOther)
+	// v0.8.4: после снятия — на ту же выборку и страницу.
+	back := url.Values{key: {msg}}
+	for _, k := range []string{"q", "kind", "view", "p"} {
+		if v := r.FormValue(k); v != "" {
+			back.Set(k, v)
+		}
+	}
+	http.Redirect(w, r, "/bans?"+back.Encode(), http.StatusSeeOther)
 }
 
 func (s *Server) ssh(w http.ResponseWriter, r *http.Request) {
