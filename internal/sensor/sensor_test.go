@@ -78,3 +78,49 @@ func TestWebFilesAndSite(t *testing.T) {
 		t.Fatalf("прочитано %d событий, ждали 3 (с ротированной копией)", n)
 	}
 }
+
+// v0.8.3: метку «sshd» в журнал может поставить любой процесс; верим root.
+func TestJournalOnlyRoot(t *testing.T) {
+	in := `{"MESSAGE":"Failed password for root from 192.0.2.1 port 1 ssh2","_UID":"1000","__REALTIME_TIMESTAMP":"1765830000000000"}
+{"MESSAGE":"Failed password for root from 192.0.2.2 port 1 ssh2","_UID":"0","__REALTIME_TIMESTAMP":"1765830000000000"}
+`
+	out := make(chan event.Event, 10)
+	ReadJournalJSON(context.Background(), strings.NewReader(in), out)
+	close(out)
+	var got []string
+	for e := range out {
+		got = append(got, e.IP.String())
+	}
+	if len(got) != 1 || got[0] != "192.0.2.2" {
+		t.Fatalf("%v", got)
+	}
+	for _, f := range []bool{true, false} {
+		if a := journalArgs(f, time.Now()); a[len(a)-1] != "_UID=0" {
+			t.Fatalf("journalctl %v", a)
+		}
+	}
+}
+
+// v0.8.3: « sshd[1]: …» внутри чужой записи — это не запись sshd.
+func TestSyslogForeignTag(t *testing.T) {
+	now := time.Date(2026, 12, 15, 21, 0, 0, 0, time.Local)
+	for _, head := range []string{"Dec 15 20:22:43 host ", "2026-12-15T20:22:43.123456+00:00 host "} {
+		if _, ok := SyslogLine(head+"auth: failed user= sshd[1]: Failed password for root from 192.0.2.1 port 1 ssh2", now); ok {
+			t.Errorf("%q: подделка принята", head)
+		}
+		if _, ok := SyslogLine(head+"sshd-session[1]: Failed password for root from 192.0.2.1 port 1 ssh2", now); !ok {
+			t.Errorf("%q: своя запись не принята", head)
+		}
+	}
+}
+
+func TestBadLinesReported(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "example.com_access"), []byte("мусор\n\n"+`192.0.2.1 - - [15/Dec/2026:20:00:00 +0000] "GET / HTTP/1.1" 200 1 "-" "x"`+"\n"), 0o644)
+	var bad []string
+	w := &Web{Globs: []string{filepath.Join(dir, "*_access")}, OnBad: func(_, l string) { bad = append(bad, l) }}
+	w.ReadAll(context.Background(), time.Time{}, false, make(chan event.Event, 10))
+	if len(bad) != 1 || bad[0] != "мусор" {
+		t.Fatalf("%q", bad)
+	}
+}

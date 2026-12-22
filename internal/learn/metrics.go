@@ -2,6 +2,7 @@ package learn
 
 import (
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/tsoyce/aegis/internal/store"
@@ -43,8 +44,12 @@ func Compute(sh []store.LearnShadow, ls []store.LearnLabel, from, to time.Time) 
 		}
 	}
 	by := map[string][]store.LearnLabel{}
+	attacked := map[string]bool{}
 	for _, l := range ls {
 		by[l.IP] = append(by[l.IP], l)
+		if l.Bad && strings.HasPrefix(l.Source, "rule:") {
+			attacked[l.IP] = true
+		}
 	}
 	var leads []int
 	for ip, r := range raised {
@@ -60,7 +65,8 @@ func Compute(sh []store.LearnShadow, ls []store.LearnLabel, from, to time.Time) 
 				} else if d := l.Hits - r.Hits; !after || d < lead {
 					after, lead = true, d
 				}
-			case !l.Bad && l.Weight >= 0.8:
+			case !l.Bad && l.Weight >= 0.8 && !(l.Source == "bot_ok" && attacked[ip]):
+				// v0.8.3: «поисковик», пойманный правилами, своим не считается.
 				safe = true
 			case !l.Bad && l.Source == "tenure":
 				tenure = true

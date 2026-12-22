@@ -70,7 +70,7 @@ func TestSetupScript(t *testing.T) {
 	if err := n.Setup([]netip.Prefix{
 		netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("100.70.1.1/32"),
 		netip.MustParsePrefix("2001:db8::/32"),
-	}); err != nil {
+	}, Bans{}); err != nil {
 		t.Fatal(err)
 	}
 	s := r.scripts[0]

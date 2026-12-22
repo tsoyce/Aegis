@@ -26,6 +26,7 @@ func learnEngine(t *testing.T, modes map[string]string) (*Engine, *fw, *store.St
 	cfg.Allow.CIDRs = []string{owner}
 	cfg.Learn.Enabled = true
 	cfg.Learn.MaxStep = 100
+	cfg.Learn.GuardMin = 0 // данных в тесте мало: судим только по точности
 	for k, v := range modes {
 		cfg.Learn.Detectors[k] = v
 	}

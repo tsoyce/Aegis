@@ -6,6 +6,7 @@ package score
 import (
 	"math"
 	"net/netip"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -99,6 +100,8 @@ type State struct {
 	win404  time.Time
 	n404    int
 	geoDone bool
+	// Asked — когда впервые спросили DNS об этом «поисковике» (v0.8.3).
+	Asked time.Time
 }
 
 // Scorer держит состояния адресов. Не потокобезопасен: им владеет движок.
@@ -205,7 +208,9 @@ func (s *Scorer) web(st *State, ev event.Event) {
 	if st.Bot.Name == "" || st.Bot.Kind == bots.Human {
 		st.Bot = bots.Identify(ev.UA)
 	}
-	if p := s.scannerHit(ev.Path, ev.Status); p != "" {
+	// v0.8.3: подтверждённый поисковик ходит по чужим ссылкам, в том числе по
+	// нарочно подброшенным на /.env, — это не повод закрыть сайты от поиска.
+	if p := s.scannerHit(ev.Path, ev.Status); p != "" && st.BotOK != bots.Genuine {
 		s.add(st, t, "scan", "ищет уязвимости: "+p, s.W.Scanner)
 	}
 	if ev.Verb == "POST" {
@@ -244,13 +249,18 @@ func (s *Scorer) web(st *State, ev event.Event) {
 // не важен ответ сервера; для остальных — только 4xx, чтобы живой
 // phpMyAdmin своего сайта не копил счёт. v0.7: шаблон «=/путь» — точное
 // совпадение пути без query (так приходят принятые предложения опыта:
-// «/old» не должен ловить «/older-posts»).
+// «/old» не должен ловить «/older-posts»). v0.8.3: все шаблоны ищутся только
+// в пути (поиск по сайту «/search?q=/.env» — не атака), %2e и подобное
+// раскодируется.
 func (s *Scorer) scannerHit(path string, status int) string {
-	l := strings.ToLower(path)
-	bare := l
+	bare := path
 	if i := strings.IndexAny(bare, "?#"); i >= 0 {
 		bare = bare[:i]
 	}
+	if u, err := url.PathUnescape(bare); err == nil {
+		bare = u
+	}
+	bare = strings.ToLower(bare)
 	for _, p := range s.Scanner {
 		if strings.HasPrefix(p, "=") {
 			if bare == strings.ToLower(p[1:]) && (strings.HasPrefix(p, "=/.") || status >= 400) {
@@ -258,7 +268,7 @@ func (s *Scorer) scannerHit(path string, status int) string {
 			}
 			continue
 		}
-		if strings.Contains(l, strings.ToLower(p)) {
+		if strings.Contains(bare, strings.ToLower(p)) {
 			if strings.HasPrefix(p, "/.") || status >= 400 {
 				return p
 			}
@@ -282,10 +292,30 @@ func (s *Scorer) FakeBot(ip netip.Addr, t time.Time, name, host string) *State {
 	return st
 }
 
+// Attacked — v0.8.3: у адреса есть атакующая причина (перебор, фальшивый
+// бот…), а не только частота, 404 или сеть хостинга. Пути сканеров не в счёт:
+// настоящий поисковик попадает на них по чужим ссылкам.
+func (s *Scorer) Attacked(ip netip.Addr, t time.Time) bool {
+	st := s.ips[ip]
+	if st == nil {
+		return false
+	}
+	for k, a := range st.reasons {
+		if k == "rate" || k == "404" || k == "dc" || k == "scan" {
+			continue
+		}
+		if s.decay(a.points, a.at, t) > 0.5 {
+			return true
+		}
+	}
+	return false
+}
+
 // GenuineBot — поисковик подтверждён: веб-причины снимаются.
 func (s *Scorer) GenuineBot(ip netip.Addr, t time.Time) {
 	st := s.state(ip, t)
 	st.BotOK = bots.Genuine
+	delete(st.reasons, "scan") // набраны, пока шла проверка DNS
 	delete(st.reasons, "rate")
 	delete(st.reasons, "404")
 	delete(st.reasons, "dc") // поисковики живут в облаках Google и Microsoft
@@ -332,6 +362,17 @@ func (s *Scorer) Score(st *State, now time.Time) float64 {
 	var sum float64
 	for _, a := range st.reasons {
 		sum += s.decay(a.points, a.at, now)
+	}
+	return math.Min(100, sum)
+}
+
+// SSHScore — часть счёта за SSH (v0.8.3): её не набрать через CDN.
+func (s *Scorer) SSHScore(st *State, now time.Time) float64 {
+	var sum float64
+	for k, a := range st.reasons {
+		if strings.HasPrefix(k, "ssh_") {
+			sum += s.decay(a.points, a.at, now)
+		}
 	}
 	return math.Min(100, sum)
 }

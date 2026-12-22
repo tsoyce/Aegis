@@ -2,10 +2,10 @@
 <h1 class="sr-only">Обзор</h1>
 {{with .Msg}}<p class="banner ok">{{template "i" "check"}}<span>{{.}}</span></p>{{end}}
 <section class="grid" style="--min:300px">
-  <div class="card shield {{if .Paused}}paused{{else if .Enforcing}}on{{else}}off{{end}}">
+  <div class="card shield {{if or .Paused .Fault}}paused{{else if .Enforcing}}on{{else}}off{{end}}">
     <div class="state">
       <span class="badge">{{if .Enforcing}}{{template "i" "shield"}}{{else}}{{template "i" "shield-off"}}{{end}}</span>
-      <div><span class="v">{{if .Paused}}Аварийная пауза{{else if .Enforcing}}Защита включена{{else}}Защита отключена{{end}}</span>
+      <div><span class="v">{{if .Fault}}Защита не работает{{else if .Paused}}Аварийная пауза{{else if .Enforcing}}Защита включена{{else}}Защита отключена{{end}}</span>
       <p class="mute small">{{if .Paused}}Правила сняты, баны только записываются.{{else if .Enforcing}}Нарушители попадают в фаервол, повторные баны длятся дольше.{{else}}Aegis видит всех и записывает, кого забанил бы, но не банит.{{end}}</p></div>
     </div>
     <div class="stats">

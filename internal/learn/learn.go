@@ -89,7 +89,19 @@ type Config struct {
 	// рядом живут и боты, и обычные гости: ASN целиком баллов не получает,
 	// работают /24 и пути. Замер 20.12: AS13335 набрал +5 за 38 плохих из 40.
 	SharedASNs []uint `toml:"shared_asns"`
+	// GuardMin — v0.8.3: меньше поднятых за 14 дней — страж держит заморозку
+	// (о точности почти пустой модели судить рано).
+	GuardMin int `toml:"guard_min"`
+	// ProxyASNs — v0.8.3: сети-посредники (Cloudflare WARP, iCloud Private
+	// Relay, Fastly, Akamai): за одной /24 там тысячи чужих людей, поэтому у
+	// их адресов нет голоса ни за ASN, ни за /24 (замер VPN 22.12: 172.64.x,
+	// 104.23.x, 172.71.x попали в «атакующие сети»). Облака (AWS, Google,
+	// Azure) сюда не входят: /24 виртуальных машин — честный признак.
+	ProxyASNs []uint `toml:"proxy_asns"`
 }
+
+// DefaultProxyASNs — Cloudflare, Apple Private Relay, Fastly, Akamai.
+var DefaultProxyASNs = []uint{13335, 36183, 54113, 20940, 16625}
 
 // DefaultSharedASNs — Cloudflare, Google, Amazon, Microsoft, Akamai, Fastly,
 // Apple Private Relay, Meta.
@@ -99,7 +111,7 @@ func DefaultConfig() Config {
 	return Config{Cap: 35, SleepAt: "04:00", NMin: 5, MaxStep: 5, MaxIPs: 50_000,
 		Detectors: map[string]string{DetPaths: ModeShadow, DetNets: ModeShadow, DetClient: ModeShadow, DetRecidive: ModeShadow,
 			DetCampaign: ModeShadow, DetSiege: ModeShadow},
-		SharedASNs: DefaultSharedASNs}
+		SharedASNs: DefaultSharedASNs, GuardMin: 50, ProxyASNs: DefaultProxyASNs}
 }
 
 // Validate; limit — порог «ограничить»: опыт должен быть ниже него на 5.
@@ -110,8 +122,8 @@ func (c Config) Validate(limit float64) error {
 	if _, _, err := hm(c.SleepAt); err != nil {
 		return fmt.Errorf("learn.sleep_at: %q — нужно ЧЧ:ММ", c.SleepAt)
 	}
-	if c.NMin < 1 || c.MaxStep <= 0 || c.MaxIPs < 100 {
-		return fmt.Errorf("learn: n_min ≥ 1, max_step > 0, max_ips ≥ 100")
+	if c.NMin < 1 || c.MaxStep <= 0 || c.MaxIPs < 100 || c.GuardMin < 0 {
+		return fmt.Errorf("learn: n_min ≥ 1, max_step > 0, max_ips ≥ 100, guard_min ≥ 0")
 	}
 	return c.validModes()
 }
@@ -260,6 +272,7 @@ type Learner struct {
 	siege     siege
 	intelQ    []Sighting              // v0.7: свои свежие улики для моста
 	sighted   map[netip.Addr]Sighting // v0.7: улики других серверов
+	attacked  map[netip.Addr]bool     // v0.8.3: есть метка правил rule:* (за память слоя)
 	// OnDrift — v0.8: ночь дала резкий сдвиг, снимок закреплён.
 	OnDrift func(text string)
 	// ModesFile — v0.8: файл режимов, выбранных в панели ("" — не хранить).
@@ -273,7 +286,7 @@ func New(cfg Config) *Learner {
 	return &Learner{Cfg: cfg, ips: map[netip.Addr]*visitor{}, feats: map[string]*feature{},
 		model: Model{Points: map[string]Point{}}, labeled: map[string]int64{},
 		safe: map[netip.Addr]string{}, bans: map[netip.Addr][]time.Time{},
-		siege: siege{hist: map[int64]int{}, cur: map[netip.Addr]struct{}{}}, sighted: map[netip.Addr]Sighting{}}
+		siege: siege{hist: map[int64]int{}, cur: map[netip.Addr]struct{}{}}, sighted: map[netip.Addr]Sighting{}, attacked: map[netip.Addr]bool{}}
 }
 
 func day(t time.Time) int64 { return t.Unix() / 86400 }
@@ -309,6 +322,9 @@ func (l *Learner) visit(ip netip.Addr, t time.Time) *visitor {
 	if l.Geo != nil {
 		if asn, h := l.Geo(ip); asn > 0 {
 			v.asn, v.hosting = kASN+"AS"+strconv.FormatUint(uint64(asn), 10), h
+			if l.proxy(v.asn) {
+				v.net = "" // посредник: /24 не голосует
+			}
 		} else {
 			v.hosting = h
 		}
@@ -539,8 +555,15 @@ func (l *Learner) label(ip netip.Addr, bad bool, w float64, source string, now t
 	if bad && (source == "ban" || source == "manual") {
 		l.bans[ip] = append(l.bans[ip], now)
 	}
-	if !bad && w >= 0.8 {
+	if !bad && w >= 0.8 && !(source == "bot_ok" && l.attacked[ip]) {
 		l.safe[ip] = source
+	}
+	// v0.8.3: «подтверждённый поисковик», пойманный на атаке, — не свой.
+	if bad && strings.HasPrefix(source, "rule:") {
+		l.attacked[ip] = true
+		if l.safe[ip] == "bot_ok" {
+			delete(l.safe, ip)
+		}
 	}
 	// v0.7: жёсткие и ручные улики уходят по мосту на другие серверы.
 	if bad && (strings.HasPrefix(source, "rule:") || source == "manual") && len(l.intelQ) < maxIntelQ {
@@ -596,6 +619,9 @@ func (l *Learner) Explain(ip netip.Addr, now time.Time) Assessment {
 		if l.Geo != nil {
 			if asn, _ := l.Geo(ip); asn > 0 {
 				tmp.asn = kASN + "AS" + strconv.FormatUint(uint64(asn), 10)
+				if l.proxy(tmp.asn) {
+					tmp.net = ""
+				}
 			}
 		}
 		v = tmp
@@ -669,4 +695,14 @@ func (l *Learner) PathsOf(ip netip.Addr) int {
 		return len(v.paths)
 	}
 	return 0
+}
+
+// proxy — ASN-ключ сети-посредника (proxy_asns).
+func (l *Learner) proxy(asnKey string) bool {
+	for _, n := range l.Cfg.ProxyASNs {
+		if asnKey == kASN+"AS"+itoa(n) {
+			return true
+		}
+	}
+	return false
 }

@@ -5,6 +5,7 @@ package learn
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -224,5 +225,115 @@ func pinned(t *testing.T, l *Learner) {
 		if f.pts != l.model.Points[k].P {
 			t.Fatalf("признак %s: баллы %.1f, в снимке %.1f", k, f.pts, l.model.Points[k].P)
 		}
+	}
+}
+
+// v0.8.3: снимок прежней версии без заморозки — при запуске страж судит заново.
+func TestGuardOnLoad(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	c := DefaultConfig()
+	c.Enabled, c.MaxStep = true, 100
+	l := New(c)
+	l.Store = st
+	teach(l, t0)
+	l.Sleep(t0.Add(23 * time.Hour))
+	l.model.Frozen = "" // как у снимка 0.7: мало данных тогда не замораживало
+	l.SetHold("", t0.Add(23*time.Hour))
+	l2 := New(c)
+	l2.Store = st
+	if err := l2.Load(t0.Add(24 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if l2.Frozen() == "" {
+		t.Fatal("после запуска почти пустая модель не заморожена")
+	}
+	if _, err := l2.SetMode(DetPaths, ModeAdvise); !errors.Is(err, ErrFrozen) {
+		t.Fatalf("совет на почти пустой модели: %v", err)
+	}
+}
+
+// v0.8.3: /24 сетей-посредников (Cloudflare WARP и т. п.) не голосует, облака — голосуют.
+func TestProxyASNNoNetVote(t *testing.T) {
+	l := newL()
+	l.Geo = func(ip netip.Addr) (uint, bool) {
+		if ip.As4()[0] == 172 {
+			return 13335, true
+		}
+		return 16509, true
+	}
+	for i := 0; i < 20; i++ {
+		for _, ip := range []netip.Addr{ip4(172, 64, 5, i+1), ip4(203, 0, 113, i+1)} {
+			hit(l, ip, "/.env", "", t0)
+			l.Label(ip, true, 1, "rule:scan", t0.Add(time.Hour))
+		}
+	}
+	l.Sleep(t0.Add(23 * time.Hour))
+	if _, ok := l.feats[kNet+"172.64.5.0/24"]; ok {
+		t.Fatal("сеть посредника получила голоса")
+	}
+	if _, ok := l.feats[kNet+"203.0.113.0/24"]; !ok {
+		t.Fatal("облачная /24 без голосов")
+	}
+	// Баллы, набранные сетью посредника до 0.8.3, в счёт тоже не идут.
+	l.model.Points[kNet+"172.64.5.0/24"] = Point{P: 12, Bad: 30, Seen: 30}
+	d := t0.Add(24 * time.Hour)
+	hit(l, ip4(172, 64, 5, 98), "/", "", d)
+	for _, ip := range []netip.Addr{ip4(172, 64, 5, 98), ip4(172, 64, 5, 99)} {
+		for _, r := range l.Explain(ip, d).Reasons {
+			if r.Det == DetNets {
+				t.Fatalf("у адреса посредника %s причина сети: %+v", ip, r)
+			}
+		}
+	}
+	for _, r := range l.Explain(ip4(172, 64, 5, 99), t0.Add(24*time.Hour)).Reasons {
+		if r.Det == DetNets {
+			t.Fatalf("у адреса посредника причина сети: %+v", r)
+		}
+	}
+}
+
+// v0.8.3: «поисковик», пойманный правилами на атаке, своим не считается —
+// ни в памяти слоя, ни после перезапуска, ни в метриках стража.
+func TestBotOKContradicted(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	l := newL()
+	l.Store = st
+	scan, real := ip4(34, 53, 164, 103), ip4(66, 249, 66, 1)
+	hit(l, scan, "/.env", "", t0)
+	l.Label(scan, true, 1, "rule:scan", t0)
+	l.Label(scan, false, 0.8, "bot_ok", t0.Add(time.Minute))
+	l.Label(real, false, 0.8, "bot_ok", t0)
+	if l.isSafe(scan) != "" || l.isSafe(real) != "bot_ok" {
+		t.Fatalf("в памяти: сканер %q, поисковик %q", l.isSafe(scan), l.isSafe(real))
+	}
+	// Метка правил после bot_ok тоже снимает «свой».
+	late := ip4(34, 156, 210, 95)
+	l.Label(late, false, 0.8, "bot_ok", t0)
+	l.Label(late, true, 1, "rule:scan", t0.Add(time.Minute))
+	if l.isSafe(late) != "" {
+		t.Fatal("bot_ok пережил метку правил")
+	}
+	l.Flush()
+	l2 := newL()
+	l2.Store = st
+	if err := l2.Load(t0.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if l2.isSafe(scan) != "" || l2.isSafe(late) != "" || l2.isSafe(real) != "bot_ok" {
+		t.Fatalf("после перезапуска: %q %q %q", l2.isSafe(scan), l2.isSafe(late), l2.isSafe(real))
+	}
+	sh := []store.LearnShadow{{At: t0, IP: scan.String(), Extra: 30}}
+	ls, _ := st.LearnLabels(t0.Add(-time.Hour), false)
+	pend, _ := st.LearnLabels(t0.Add(-time.Hour), true)
+	if m := Compute(sh, append(ls, pend...), t0.Add(-time.Hour), t0.Add(time.Hour)); m.FalseSafe != 0 {
+		t.Fatalf("страж считает сканер своим: %+v", m)
 	}
 }
