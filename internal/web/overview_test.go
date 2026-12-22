@@ -120,7 +120,7 @@ func TestSections(t *testing.T) {
 	if w := post("/allow", "cidr=203.0.113.0/24&note=office"); w.Code != http.StatusSeeOther || !s.E.Allow.Prefixes()[len(s.E.Allow.Prefixes())-1].Contains(netip.MustParseAddr("203.0.113.5")) {
 		t.Errorf("белый список: %d %s", w.Code, w.Header().Get("Location"))
 	}
-	if w := post("/allow", "cidr=nonsense"); !strings.Contains(w.Header().Get("Location"), "/allow?m=") {
+	if w := post("/allow", "cidr=nonsense"); !strings.Contains(w.Header().Get("Location"), "/allow?e=") {
 		t.Errorf("мусор в белый список: %s", w.Header().Get("Location"))
 	}
 	if w := post("/mode", "do=observe&back=/"); !strings.HasPrefix(w.Header().Get("Location"), "/?m=") {

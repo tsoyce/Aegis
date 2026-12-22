@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tsoyce/aegis/internal/engine"
 	"github.com/tsoyce/aegis/internal/store"
 )
 
@@ -136,7 +137,7 @@ func (s *Server) bans(w http.ResponseWriter, r *http.Request) {
 	v := r.URL.Query()
 	q := banQuery{Q: strings.TrimSpace(v.Get("q")), Kind: v.Get("kind"), View: v.Get("view")}
 	q.Page, _ = strconv.Atoi(v.Get("p"))
-	if q.View != "past" {
+	if q.View != "past" && q.View != "repeat" {
 		q.View = ""
 	}
 	// Число на «Действуют» — по той же выборке, что и список, а не по памяти
@@ -148,10 +149,28 @@ func (s *Server) bans(w http.ResponseWriter, r *http.Request) {
 	if q.View == "past" {
 		all, _ = s.S.Bans(now, false, 2000)
 	}
+	data := map[string]any{"Title": "Баны", "BQ": q, "NActive": nActive, "Now": now, "Msg": v.Get("m"), "Err": v.Get("e")}
+	if q.View == "repeat" {
+		// v0.8.4: повторные нарушители — кого правила банили не меньше двух раз.
+		offs, err := s.E.Offenders(500)
+		if err != nil {
+			data["Err"] = err.Error()
+		}
+		var keep []engine.Offender
+		for _, o := range offs {
+			if banMatch(store.Ban{IP: o.IP, Reason: o.Reason}, q.Q) {
+				keep = append(keep, o)
+			}
+		}
+		from, to, pages := paginate(len(keep), q.Page, banPage, q)
+		data["Rows"], data["Offenders"], data["N"], data["From"], data["To"], data["Pages"] = keep[from:to], keep[from:to], len(keep), from+1, to, pages
+		s.render(w, r, "bans", data)
+		return
+	}
 	rows, kinds := filterBans(all, q)
 	from, to, pages := paginate(len(rows), q.Page, banPage, q)
-	s.render(w, r, "bans", map[string]any{"Title": "Баны", "Rows": rows[from:to], "N": len(rows), "From": from + 1, "To": to,
-		"Kinds": kinds, "Pages": pages, "BQ": q, "NActive": nActive, "Now": now, "Msg": v.Get("m")})
+	data["Rows"], data["N"], data["From"], data["To"], data["Kinds"], data["Pages"] = rows[from:to], len(rows), from+1, to, kinds, pages
+	s.render(w, r, "bans", data)
 }
 
 // dedupBans — после продления у адреса две действующие записи; показываем
@@ -182,7 +201,7 @@ func (s *Server) extendBan(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	msg := ""
+	msg, key := "", "e"
 	switch {
 	case add == 0:
 		msg = "Неизвестный срок продления"
@@ -198,13 +217,13 @@ func (s *Server) extendBan(w http.ResponseWriter, r *http.Request) {
 		} else {
 			err = aerr
 		}
-		msg = t + ": бан продлён до " + now.Add(ttl).Local().Format("02.01 15:04")
+		msg, key = t+": бан продлён до "+now.Add(ttl).Local().Format("02.01 15:04"), "m"
 		if err != nil {
-			msg = err.Error()
+			msg, key = err.Error(), "e"
 		}
 	}
 	s.E.Audit(s.session(r).Sub, "ban_extend", t, msg)
-	back := url.Values{"m": {msg}}
+	back := url.Values{key: {msg}}
 	for _, k := range []string{"q", "kind", "p"} {
 		if v := r.FormValue(k); v != "" {
 			back.Set(k, v)

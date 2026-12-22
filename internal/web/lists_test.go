@@ -126,3 +126,61 @@ func TestSummaryStatsCache(t *testing.T) {
 		t.Errorf("после минуты — пересчёт: %d", st.Fails)
 	}
 }
+
+// v0.8.4: белый список по источникам, отказ — красным; повторные нарушители на «Банах».
+func TestAllowGroupsAndRepeat(t *testing.T) {
+	s, _ := setup(t)
+	h := s.Panel()
+	c := pwLogin(t, h)
+	get := func(p string) string {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("GET", p, nil)
+		r.AddCookie(c)
+		h.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("%s: %d %s", p, w.Code, w.Body)
+		}
+		return w.Body.String()
+	}
+	csrf := s.csrfToken(func() *http.Request { r := httptest.NewRequest("GET", "/", nil); r.AddCookie(c); return r }())
+	post := func(body string) string {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("POST", "/allow", strings.NewReader(body+"&csrf="+csrf))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.AddCookie(c)
+		h.ServeHTTP(w, r)
+		return w.Header().Get("Location")
+	}
+	post("cidr=203.0.113.0/24&note=office")
+	b := get("/allow")
+	panel, built := strings.Index(b, "Добавлены в панели"), strings.Index(b, "Встроенные")
+	if panel < 0 || built < 0 || panel > built {
+		t.Fatalf("группы: панель %d, встроенные %d", panel, built)
+	}
+	if n := strings.Count(b, ">Убрать</button>"); n != 1 || strings.Index(b, ">Убрать</button>") > built {
+		t.Errorf("кнопок «Убрать» %d, а нужна одна, в группе панели", n)
+	}
+	l := post("cidr=nonsense")
+	if !strings.HasPrefix(l, "/allow?e=") {
+		t.Fatalf("отказ ушёл как успех: %s", l)
+	}
+	if b := get(l); !strings.Contains(b, `class="banner bad"`) {
+		t.Error("отказ не красным баннером")
+	}
+
+	now := time.Now()
+	for i := 0; i < 3; i++ {
+		s.S.AddBan(store.Ban{IP: "198.51.100.66", At: now.Add(-time.Duration(48-i*20) * time.Hour), Until: now.Add(-time.Duration(47-i*20) * time.Hour), Reason: "ищет уязвимости: /.env (+50)", Applied: true, By: "auto"})
+	}
+	s.S.AddBan(store.Ban{IP: "198.51.100.67", At: now.Add(-time.Hour), Until: now.Add(time.Hour), Reason: "один раз", Applied: true, By: "auto"})
+	b = get("/bans?view=repeat")
+	if strings.Count(b, `aria-current="page">`) != 0 && strings.Contains(b, `aria-current="page">Действуют`) {
+		t.Error("на «Повторных» подсвечена вкладка «Действуют»")
+	}
+	if !strings.Contains(b, "198.51.100.66") || !strings.Contains(b, "3 бана") || strings.Contains(b, "198.51.100.67") {
+		t.Errorf("повторные: %s", b[strings.Index(b, "Попадались"):][:400])
+	}
+	if b := get("/bans?view=repeat&q=203.0.113"); strings.Contains(b, "198.51.100.66") {
+		t.Error("поиск в повторных не работает")
+	}
+}

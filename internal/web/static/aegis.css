@@ -254,3 +254,5 @@ body.bare main{display:grid;place-items:center;min-height:100vh;max-width:none}
 .day[open]>summary::after{transform:rotate(-135deg)}
 .day>summary .mute{font-weight:400;margin-left:auto}
 .day .inc:first-of-type{border-top:0}
+@media(min-width:701px){.ban.off{grid-template-columns:176px 112px 104px minmax(0,1fr)}}
+@media(max-width:700px){.ban.off .rsn{grid-column:1/-1}.seg a{padding:0 8px}}

@@ -151,7 +151,7 @@ func TestAllowScreenRemove(t *testing.T) {
 		}
 		w := b.do("POST", "p", "/allow", f)
 		m, _ := url.Parse(w.Header().Get("Location"))
-		return m.Query().Get("m")
+		return m.Query().Get("m") + m.Query().Get("e") // ошибки с v0.8.4 идут в e
 	}
 	if m := post("cidr", "0.0.0.0/0"); !strings.Contains(m, "не шире") {
 		t.Fatalf("весь мир: %q", m)

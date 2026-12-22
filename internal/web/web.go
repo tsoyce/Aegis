@@ -788,13 +788,13 @@ func (s *Server) ipAction(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) liftBan(w http.ResponseWriter, r *http.Request) {
 	t := r.FormValue("target")
-	msg := t + ": бан снят"
+	msg, key := t+": бан снят", "m"
 	if err := s.E.Lift(t); err != nil {
-		msg = err.Error()
+		msg, key = err.Error(), "e"
 	}
 	s.E.Audit(s.session(r).Sub, "unban", t, msg)
 	// v0.8.4: после снятия — на ту же выборку и страницу.
-	back := url.Values{"m": {msg}}
+	back := url.Values{key: {msg}}
 	for _, k := range []string{"q", "kind", "view", "p"} {
 		if v := r.FormValue(k); v != "" {
 			back.Set(k, v)
